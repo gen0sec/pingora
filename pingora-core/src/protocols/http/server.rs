@@ -1021,6 +1021,23 @@ where
         }
     }
 
+    /// Whether this session continues a keep-alive connection that already served a request.
+    ///
+    /// Always false for H2 / Subrequest / Custom.
+    pub fn is_reused(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_reused(),
+            _ => false,
+        }
+    }
+
+    /// Mark this session as continuing a keep-alive connection. No-op for non-H1 sessions.
+    pub fn set_reused(&mut self, reused: bool) {
+        if let Self::H1(s) = self {
+            s.set_reused(reused);
+        }
+    }
+
     /// Whether HTTP/1.1 request pipelining is enabled for this session.
     ///
     /// Always false for H2 / Subrequest / Custom (pipelining is an H/1.1-only

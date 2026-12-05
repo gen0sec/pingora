@@ -162,6 +162,8 @@ pub struct HttpSession {
     /// [`super::super::HttpPersistentSettings`] into the next session.
     /// Scoped narrowly so it cannot affect FIN / `abort_on_close` semantics.
     pipelined_idle_bytes_stashed: bool,
+    /// Set when this session continues a keep-alive connection that already served a request.
+    reused: bool,
 }
 
 impl HttpSession {
@@ -211,6 +213,7 @@ impl HttpSession {
             pipelining_enabled: false,
             pipelined_prefix: None,
             pipelined_idle_bytes_stashed: false,
+            reused: false,
         }
     }
 
@@ -1060,6 +1063,16 @@ impl HttpSession {
     /// Enable or disable the cancel-safe proxy task API for this session.
     pub fn set_proxy_tasks_enabled(&mut self, enabled: bool) {
         self.proxy_tasks_enabled = enabled;
+    }
+
+    /// Whether this session continues a keep-alive connection that already served a request.
+    pub fn is_reused(&self) -> bool {
+        self.reused
+    }
+
+    /// Mark this session as continuing a keep-alive connection.
+    pub fn set_reused(&mut self, reused: bool) {
+        self.reused = reused;
     }
 
     /// Whether HTTP/1.1 request pipelining is enabled for this session.

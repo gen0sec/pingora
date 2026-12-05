@@ -81,6 +81,11 @@ use pingora_error::{Error, ErrorSource, ErrorType::*, OrErr, Result};
 
 const TASK_BUFFER_SIZE: usize = 4;
 
+/// How long a connection that has not served a request yet may keep waiting for its first one
+/// once shutdown has begun. It MUST stay below the default `graceful_shutdown_timeout_seconds`
+/// (5 s) so that exit is not delayed.
+const FIRST_REQUEST_SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
+
 /// Caps per-proxy padding and one-time shutdown fan-out on very large hosts.
 const MAX_SHUTDOWN_NOTIFY_SHARDS: usize = 256;
 
@@ -336,12 +341,26 @@ where
     {
         // phase 1 read request header
 
-        let res = tokio::select! {
-            biased; // biased select is cheaper, and we don't want to drop already buffered requests
-            res = downstream_session.read_request() => { res }
-            _ = self.await_shutdown() => {
-                // service shutting down, dropping the connection to stop more req from coming in
-                return None;
+        let reused = downstream_session.is_reused();
+        let res = {
+            let read = downstream_session.read_request();
+            tokio::pin!(read);
+            tokio::select! {
+                biased; // biased select is cheaper, and we don't want to drop already buffered requests
+                res = &mut read => { res }
+                _ = self.await_shutdown() => {
+                    if reused {
+                        // idle keepalive connection, dropping it to stop more req from coming in
+                        return None;
+                    }
+                    // A new connection may already have its first request in flight, e.g.
+                    // accepted on a listener shared with the process taking over. Wait for it
+                    // for a bounded time; the caller then answers it with keepalive off.
+                    match time::timeout(FIRST_REQUEST_SHUTDOWN_WAIT, &mut read).await {
+                        Ok(res) => res,
+                        Err(_) => return None,
+                    }
+                }
             }
         };
         match res {
@@ -1673,7 +1692,7 @@ where
             None => return None, // bad request
         };
 
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || self.shutdown_flag.load(Ordering::Acquire) {
             // stop downstream from reusing if this service is shutting down soon
             session.set_keepalive(None);
         }
@@ -2791,6 +2810,13 @@ mod tests {
         Box::new(HttpSession::new_http1(Box::new(stream)))
     }
 
+    /// An idle keep-alive connection: it has served a request already.
+    fn idle_reused_session() -> Box<HttpSession> {
+        let mut session = pending_session();
+        session.set_reused(true);
+        session
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_wakes_parked_read_requests() {
         let conf = ServerConf {
@@ -2801,7 +2827,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let proxy = proxy.clone();
-                tokio::spawn(async move { proxy.handle_new_request(pending_session()).await })
+                tokio::spawn(async move { proxy.handle_new_request(idle_reused_session()).await })
             })
             .collect();
         // let the tasks park in read_request()
@@ -2824,10 +2850,131 @@ mod tests {
         // wait for a notification that will never come
         let session = time::timeout(
             Duration::from_secs(5),
-            proxy.handle_new_request(pending_session()),
+            proxy.handle_new_request(idle_reused_session()),
         )
         .await
         .expect("read_request parked after shutdown");
         assert!(session.is_none());
+    }
+
+    /// A socket backed by an in-memory pipe, so a test can send the request late.
+    #[derive(Debug)]
+    struct DuplexVirtualSocket(tokio::io::DuplexStream);
+
+    impl AsyncRead for DuplexVirtualSocket {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for DuplexVirtualSocket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl VirtualSocket for DuplexVirtualSocket {
+        fn set_socket_option(&self, _opt: VirtualSockOpt) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn duplex_session() -> (Box<HttpSession>, tokio::io::DuplexStream) {
+        let (server, client) = tokio::io::duplex(4096);
+        let stream = L4Stream::from(VirtualSocketStream::new(Box::new(DuplexVirtualSocket(
+            server,
+        ))));
+        (Box::new(HttpSession::new_http1(Box::new(stream))), client)
+    }
+
+    #[tokio::test]
+    async fn new_connection_request_arriving_after_shutdown_is_served_and_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        let (mut session, mut client) = duplex_session();
+        session.set_keepalive(Some(60));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let handle = {
+            let proxy = proxy.clone();
+            tokio::spawn(async move { proxy.process_new_http(*session, &shutdown).await })
+        };
+        // let the session park in read_request(), then begin shutdown
+        time::sleep(Duration::from_millis(50)).await;
+        proxy.http_cleanup().await;
+        time::sleep(Duration::from_millis(50)).await;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        let reused = time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("session was not served")
+            .unwrap();
+        assert!(reused.is_none(), "connection must close after the response");
+        let mut response = Vec::new();
+        time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+            .await
+            .expect("connection left open")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 "),
+            "no response: {response:?}"
+        );
+        assert!(
+            response.to_ascii_lowercase().contains("connection: close"),
+            "keepalive not turned off: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reused_idle_connection_is_closed_on_shutdown() {
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        let (mut session, _client) = duplex_session();
+        session.set_reused(true);
+        let handle = {
+            let proxy = proxy.clone();
+            tokio::spawn(async move { proxy.handle_new_request(session).await })
+        };
+        time::sleep(Duration::from_millis(50)).await;
+        proxy.http_cleanup().await;
+        let session = time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("idle reused connection was held open")
+            .unwrap();
+        assert!(session.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_new_connection_is_closed_after_the_bound_on_shutdown() {
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        proxy.http_cleanup().await;
+        let start = time::Instant::now();
+        let session = proxy.handle_new_request(pending_session()).await;
+        assert!(session.is_none());
+        assert!(start.elapsed() >= FIRST_REQUEST_SHUTDOWN_WAIT);
+        // shutdown must not be held longer than its default grace period
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
