@@ -1171,3 +1171,285 @@ mod tests {
         assert_eq!(preferred.get(&h2_only), Some(ALPN::H1));
     }
 }
+
+/// Behaviour of the HTTP/1 idle pool as seen through [TransportConnector], on loopback only.
+/// Not gated on a TLS feature so that the plain `connectors::` test run executes it.
+#[cfg(all(test, unix))]
+mod pool_baseline_tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    use pingora_error::Result;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+    use crate::upstreams::peer::{BasicPeer, Peer};
+
+    const IDLE: Duration = Duration::from_millis(200);
+    const SLACK: Duration = Duration::from_millis(1500);
+    // time for the watcher of a parked stream to notice an event
+    const SETTLE: Duration = Duration::from_millis(300);
+
+    async fn loopback_origin() -> (TcpListener, BasicPeer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        (listener, peer)
+    }
+
+    async fn is_eof(origin: &mut TcpStream, wait: Duration) -> bool {
+        let mut buf = [0u8; 1];
+        matches!(timeout(wait, origin.read(&mut buf)).await, Ok(Ok(0)))
+    }
+
+    #[tokio::test]
+    async fn idle_stream_is_closed_after_idle_timeout() {
+        let (listener, peer) = loopback_origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut origin, _) = listener.accept().await.unwrap();
+
+        let start = Instant::now();
+        connector.release_stream(stream, peer.reuse_hash(), Some(IDLE));
+        assert!(
+            is_eof(&mut origin, IDLE + SLACK).await,
+            "origin saw no EOF within the idle timeout plus slack"
+        );
+        assert!(
+            start.elapsed() >= IDLE / 2,
+            "closed before the idle timeout"
+        );
+        assert!(connector.reused_stream(&peer).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn closed_upstream_is_not_reused() {
+        let (listener, peer) = loopback_origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (origin, _) = listener.accept().await.unwrap();
+
+        connector.release_stream(stream, peer.reuse_hash(), None);
+        drop(origin);
+        sleep(SETTLE).await;
+        assert!(connector.reused_stream(&peer).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn half_closed_upstream_is_not_reused() {
+        let (listener, peer) = loopback_origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut origin, _) = listener.accept().await.unwrap();
+
+        connector.release_stream(stream, peer.reuse_hash(), None);
+        origin.shutdown().await.unwrap(); // FIN, the socket itself stays open
+        sleep(SETTLE).await;
+        assert!(connector.reused_stream(&peer).await.is_none());
+        drop(origin);
+    }
+
+    fn counting_callback() -> (Arc<AtomicUsize>, PoolCallback) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let cb: PoolCallback = Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        (count, cb)
+    }
+
+    #[tokio::test]
+    async fn pool_size_cap_evicts_oldest_and_calls_callback_once() {
+        let (listener, peer) = loopback_origin().await;
+        let (count, cb) = counting_callback();
+        let mut opts = ConnectorOptions::new(2);
+        opts.keepalive_pool_callback = Some(cb);
+        let connector = TransportConnector::new(Some(opts));
+
+        let mut origins = Vec::new();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let stream = connector.new_stream(&peer).await.unwrap();
+            origins.push(listener.accept().await.unwrap().0);
+            ids.push(stream.id());
+            connector.release_stream(stream, peer.reuse_hash(), None);
+        }
+        sleep(SETTLE).await;
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "one eviction, one callback"
+        );
+        assert!(
+            is_eof(&mut origins[0], SLACK).await,
+            "oldest was not closed"
+        );
+        assert!(!is_eof(&mut origins[1], Duration::from_millis(100)).await);
+        assert!(!is_eof(&mut origins[2], Duration::from_millis(100)).await);
+
+        let a = connector
+            .reused_stream(&peer)
+            .await
+            .expect("first survivor");
+        let b = connector
+            .reused_stream(&peer)
+            .await
+            .expect("second survivor");
+        assert!(connector.reused_stream(&peer).await.is_none());
+        let got: HashSet<_> = [a.id(), b.id()].into();
+        assert_eq!(got, HashSet::from([ids[1], ids[2]]));
+        sleep(SETTLE).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1, "reuse must not call back");
+    }
+
+    #[tokio::test]
+    async fn callback_not_called_on_reuse_timeout_or_close() {
+        let (listener, peer) = loopback_origin().await;
+        let (count, cb) = counting_callback();
+        let mut opts = ConnectorOptions::new(16);
+        opts.keepalive_pool_callback = Some(cb);
+        let connector = TransportConnector::new(Some(opts));
+
+        // closed by the origin
+        let s = connector.new_stream(&peer).await.unwrap();
+        let (origin, _) = listener.accept().await.unwrap();
+        connector.release_stream(s, peer.reuse_hash(), None);
+        drop(origin);
+        sleep(SETTLE).await;
+
+        // closed by the idle timeout
+        let s = connector.new_stream(&peer).await.unwrap();
+        let (mut origin, _) = listener.accept().await.unwrap();
+        connector.release_stream(s, peer.reuse_hash(), Some(IDLE));
+        assert!(is_eof(&mut origin, IDLE + SLACK).await);
+
+        // picked up again
+        let s = connector.new_stream(&peer).await.unwrap();
+        let (_origin, _) = listener.accept().await.unwrap();
+        connector.release_stream(s, peer.reuse_hash(), None);
+        assert!(connector.reused_stream(&peer).await.is_some());
+
+        sleep(SETTLE).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    // Set to true to see the exclusivity check fail.
+    const SWAP_REPLIES: bool = false;
+
+    async fn echo_server(listener: TcpListener) {
+        // with SWAP_REPLIES each reply is the previous request's line
+        let delayed: Arc<StdMutex<Option<Vec<u8>>>> = Arc::new(StdMutex::new(None));
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                return;
+            };
+            let delayed = delayed.clone();
+            tokio::spawn(async move {
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    match conn.read(&mut b).await {
+                        Ok(1) => {}
+                        _ => return,
+                    }
+                    line.push(b[0]);
+                    if b[0] == b'\n' {
+                        let reply = if SWAP_REPLIES {
+                            delayed
+                                .lock()
+                                .unwrap()
+                                .replace(line.clone())
+                                .unwrap_or(line.clone())
+                        } else {
+                            line.clone()
+                        };
+                        if conn.write_all(&reply).await.is_err() {
+                            return;
+                        }
+                        line.clear();
+                    }
+                }
+            });
+        }
+    }
+
+    async fn roundtrip(
+        connector: &TransportConnector,
+        peer: &BasicPeer,
+        nonce: &str,
+    ) -> Result<()> {
+        let (mut stream, _reused) = connector.get_stream(peer).await?;
+        let msg = format!("{nonce}\n");
+        stream.write_all(msg.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut got = vec![0u8; msg.len()];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut got))
+            .await
+            .expect("no reply")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&got),
+            msg,
+            "got another task's reply"
+        );
+        connector.release_stream(stream, peer.reuse_hash(), Some(Duration::from_secs(5)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_release_and_reuse_keeps_streams_exclusive() {
+        let (listener, peer) = loopback_origin().await;
+        tokio::spawn(echo_server(listener));
+        let connector = Arc::new(TransportConnector::new(None));
+        let peer = Arc::new(peer);
+
+        let tasks: Vec<_> = (0..4)
+            .map(|w| {
+                let connector = connector.clone();
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    for i in 0..500 {
+                        roundtrip(&connector, &peer, &format!("w{w}-i{i}"))
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn idle_streams_close_when_runtime_shuts_down() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        let origin = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut b = [0u8; 1];
+            matches!(conn.read(&mut b), Ok(0))
+        });
+
+        let connector = rt.block_on(async {
+            let connector = TransportConnector::new(None);
+            let stream = connector.new_stream(&peer).await.unwrap();
+            connector.release_stream(stream, peer.reuse_hash(), None);
+            connector
+        });
+        rt.shutdown_timeout(Duration::from_secs(2));
+        drop(connector);
+        assert!(origin.join().unwrap(), "origin saw no EOF after shutdown");
+    }
+}

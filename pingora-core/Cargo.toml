@@ -143,3 +143,7 @@ openssl_derived = ["any_tls"]
 any_tls = ["dep:tokio-util"]
 sentry = ["dep:sentry"]
 connection_filter = []
+
+[[bench]]
+name = "connector_reuse"
+harness = false
