@@ -1607,32 +1607,47 @@ mod idle_watch_tests {
     fn watch_runs_on_the_releasing_worker() {
         let rt = pingora_runtime::Runtime::new_no_steal(4, "idle-watch");
         let handle = rt.get_handle().clone();
-        for round in 0..20 {
-            let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-            let releasing = handle.block_on(async move {
-                tokio::spawn(async move {
-                    let (listener, peer) = origin().await;
-                    let connector = TransportConnector::new(None);
-                    let stream = connector.new_stream(&peer).await.unwrap();
-                    let _accepted = listener.accept().await.unwrap();
-                    connector.release_stream(stream, key, None);
-                    let releasing = std::thread::current().id();
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while idle_watch_hook::thread_of(key).is_none() {
-                        assert!(Instant::now() < deadline, "the watch never started");
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    releasing
-                })
+        let workers = handle.block_on(async {
+            tokio::spawn(async { pingora_runtime::current_no_steal_handles().unwrap() })
                 .await
                 .unwrap()
+        });
+        assert_eq!(workers.len(), 4);
+        let mut releasers = std::collections::HashSet::new();
+        for round in 0..20 {
+            let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+            // Release from a different worker each round.
+            let worker = workers[round % workers.len()].clone();
+            let releasing = handle.block_on(async move {
+                worker
+                    .spawn(async move {
+                        let (listener, peer) = origin().await;
+                        let connector = TransportConnector::new(None);
+                        let stream = connector.new_stream(&peer).await.unwrap();
+                        let _accepted = listener.accept().await.unwrap();
+                        connector.release_stream(stream, key, None);
+                        let releasing = std::thread::current().id();
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while idle_watch_hook::thread_of(key).is_none() {
+                            assert!(Instant::now() < deadline, "the watch never started");
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        releasing
+                    })
+                    .await
+                    .unwrap()
             });
             assert_eq!(
                 idle_watch_hook::thread_of(key),
                 Some(releasing),
                 "round {round}: the watch left the releasing worker"
             );
+            releasers.insert(releasing);
         }
+        assert!(
+            releasers.len() >= 2,
+            "every release came from one worker: {releasers:?}"
+        );
     }
 
     /// Runs `fut` as a task of a 4-thread no-steal runtime.
