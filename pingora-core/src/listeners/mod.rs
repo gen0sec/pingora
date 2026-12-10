@@ -78,7 +78,7 @@ pub use crate::tls::listeners as tls;
 use crate::protocols::{l4::socket::SocketAddr, proxy_protocol, tls::TlsRef, Stream};
 use crate::upstreams::peer::Tracer;
 use log::{debug, warn};
-use pingora_error::{ErrorType::*, OrErr};
+use pingora_error::ErrorType::*;
 
 /// Callback function type for ClientHello extraction
 /// This allows external code (like moat) to generate fingerprints from ClientHello
@@ -581,10 +581,11 @@ impl UninitializedStream {
                             | std::io::ErrorKind::ConnectionAborted => {
                                 debug!("Connection closed during ClientHello extraction: {:?}", e);
                                 // Return error to abort the connection instead of proceeding to TLS handshake
-                                return Err(e).or_err(
+                                return Err(E::from(Error::because(
                                     AcceptError,
                                     "Connection closed during ClientHello extraction",
-                                );
+                                    e,
+                                )));
                             }
                             _ => {
                                 debug!("Non-fatal error extracting ClientHello: {:?}", e);
@@ -643,7 +644,11 @@ impl UninitializedStream {
                 }
 
                 // Perform TLS handshake with wrapped stream
-                let tls_stream = tls.tls_handshake_checked(wrapper, check).await?;
+                let tls_stream = tls
+                    .tls_handshake_checked(wrapper, move |w: &ClientHelloWrapper<L4Stream>| {
+                        check(w.get_ref())
+                    })
+                    .await?;
                 Ok(Box::new(tls_stream))
             }
 
@@ -1014,6 +1019,8 @@ mod test {
             tls: None,
             l4_buffer: L4BufferSettings::default(),
             pre_tls_callback: None,
+            limits: Arc::new(EndpointLimits::new(AcceptLimits::default(), "test".into())),
+            pending: PendingHandshake::uncounted(),
         };
 
         let started = std::time::Instant::now();

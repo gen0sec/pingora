@@ -249,7 +249,7 @@ mod tests {
         assert!(buf.raise_capacity(6));
         buf.write_to_buffer(&Bytes::from_static(b"abcdef"));
         assert!(!buf.is_truncated());
-}
+    }
 
     #[test]
     fn mixed_chunk_sizes_round_trip() {

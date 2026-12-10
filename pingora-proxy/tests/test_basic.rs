@@ -1447,18 +1447,6 @@ fn assert_connect_tunnel_response(resp: &[u8], tunnel_bytes: &[u8]) {
     assert_eq!(&resp[header_end..], tunnel_bytes);
 }
 
-/// Read a complete HTTP/1 header block. A single `read()` can return a partial
-/// request line, so responding or asserting on one risks a flaky failure.
-async fn read_h1_head(stream: &mut TcpStream) -> String {
-    let mut head = Vec::new();
-    let mut buf = [0u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let read = stream.read(&mut buf).await.unwrap();
-        assert_ne!(0, read, "connection closed before end of headers");
-        head.extend_from_slice(&buf[..read]);
-    }
-    String::from_utf8_lossy(&head).into_owned()
-}
 
 #[tokio::test]
 async fn test_absolute_form_request_target_h1() {

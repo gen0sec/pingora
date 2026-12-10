@@ -730,7 +730,7 @@ where
                         && session.was_upgraded()
                         && !session.downstream_session.tunnel_supports_half_close()
                     {
-                        response_state.maybe_set_upstream_done(true);
+                        response_state.maybe_set_upstream_delivery_done(true);
                     }
                     let is_body_done = session.is_body_done();
                     match self.send_body_to2(session, body, is_body_done, client_body, ctx, write_timeout).await {

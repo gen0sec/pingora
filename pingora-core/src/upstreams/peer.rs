@@ -1045,9 +1045,9 @@ mod tests {
     /// in `h2_max_header_list_size` must not share one.
     #[test]
     fn peers_with_different_header_list_bounds_do_not_share_a_connection() {
-        let mut bounded = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into());
+        let mut bounded = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into()).unwrap();
         bounded.options.h2_max_header_list_size = Some(64 * 1024);
-        let mut unbounded = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into());
+        let mut unbounded = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into()).unwrap();
         unbounded.options.h2_max_header_list_size = None;
 
         assert_ne!(
@@ -1056,7 +1056,7 @@ mod tests {
             "a bounded peer must not reuse a connection established without the bound"
         );
 
-        let mut same = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into());
+        let mut same = HttpPeer::new("1.1.1.1:443", true, "one.one.one.one".into()).unwrap();
         same.options.h2_max_header_list_size = Some(64 * 1024);
         assert_eq!(
             bounded.reuse_hash(),
