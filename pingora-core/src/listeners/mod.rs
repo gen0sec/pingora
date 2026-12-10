@@ -465,6 +465,16 @@ impl TransportStack {
         // placeholder
     }
 
+    /// A stack on a duplicate of this one's listening socket, registered with the current tokio
+    /// runtime. Everything else, including the [`EndpointLimits`], is shared with this stack.
+    #[cfg(unix)]
+    pub(crate) fn clone_for_current_runtime(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            l4: self.l4.clone_for_current_runtime()?,
+            ..self.clone()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.l4.local_addr()
