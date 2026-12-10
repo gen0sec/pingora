@@ -36,6 +36,9 @@
 //!
 //! If looking to build a (reverse) proxy, see [`pingora-proxy`](https://docs.rs/pingora-proxy) crate.
 //!
+//! The [user guide](https://github.com/cloudflare/pingora/blob/main/docs/user_guide/index.md) introduces
+//! both crates and walks through building a proxy with them.
+//!
 //! # Feature flags
 #![cfg_attr(
     feature = "document-features",
@@ -98,4 +101,19 @@ pub mod prelude {
     #[cfg(feature = "time")]
     #[cfg_attr(docsrs, doc(cfg(feature = "time")))]
     pub use pingora_timeout::*;
+}
+
+#[cfg(all(test, feature = "dial9-cpu-profiling"))]
+mod dial9_cpu_profiling_api_tests {
+    use crate::server::{CpuProfilingConfig, Dial9RuntimeOpts, EventSource, SchedEventConfig};
+
+    #[test]
+    fn profiling_configuration_is_available_through_pingora_server() {
+        let opts = Dial9RuntimeOpts::new("trace")
+            .with_cpu_profiling(CpuProfilingConfig::default().event_source(EventSource::SwCpuClock))
+            .with_sched_events(SchedEventConfig::default());
+
+        assert!(opts.cpu_profiling.is_some());
+        assert!(opts.sched_events.is_some());
+    }
 }

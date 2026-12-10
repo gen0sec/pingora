@@ -14,9 +14,11 @@
 
 //! Defines where to connect to and how to connect to a remote server
 
-use crate::connectors::{l4::BindTo, L4Connect};
+use crate::connectors::{l4::BindTo, ConnectAdmission, L4Connect};
 use crate::protocols::l4::socket::SocketAddr;
 use crate::protocols::tls::CaType;
+#[cfg(feature = "boringssl")]
+use crate::protocols::tls::CertVerifyHook;
 #[cfg(feature = "openssl_derived")]
 use crate::protocols::tls::HandshakeCompleteHook;
 #[cfg(feature = "s2n")]
@@ -304,6 +306,16 @@ pub trait Peer: Display + Clone {
             .upstream_tls_handshake_complete_hook
             .as_ref()
     }
+
+    /// Returns a hook that should be run once after the upstream's certificate chain is verified.
+    ///
+    /// See [`PeerOptions::upstream_tls_cert_verify_hook`].
+    #[cfg(feature = "boringssl")]
+    fn upstream_tls_cert_verify_hook(&self) -> Option<&CertVerifyHook> {
+        self.get_peer_options()?
+            .upstream_tls_cert_verify_hook
+            .as_ref()
+    }
 }
 
 /// A simple TCP or TLS peer without many complicated settings.
@@ -367,6 +379,8 @@ impl Peer for BasicPeer {
     fn reuse_hash(&self) -> u64 {
         let mut hasher = AHasher::default();
         self._address.hash(&mut hasher);
+        // fixed on the TLS stream when the connection is made
+        self.options.tls_write_coalescing.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -499,6 +513,10 @@ pub enum H1UpgradePolicy {
 pub struct PeerOptions {
     pub bind_to: Option<BindTo>,
     pub connection_timeout: Option<Duration>,
+    /// With [`Self::connect_admission`] set, this bounds how long a request waits for a released
+    /// or newly dialed connection instead of its own dial, and the admission's
+    /// [`handshake_timeout`](crate::connectors::ConnectAdmission::handshake_timeout) applies when
+    /// it is `None`.
     pub total_connection_timeout: Option<Duration>,
     pub read_timeout: Option<Duration>,
     pub idle_timeout: Option<Duration>,
@@ -568,6 +586,24 @@ pub struct PeerOptions {
     pub second_keyshare: bool,
     /// whether to enable TCP fast open
     pub tcp_fast_open: bool,
+    /// Whether to coalesce the vectored writes of TLS connections to this peer, which is
+    /// default off. See `SslStream::enable_write_coalescing`. Only BoringSSL and OpenSSL
+    /// connections support it; other TLS backends ignore it.
+    ///
+    /// **Note:** This field is unstable and may be removed or changed in future versions.
+    pub tls_write_coalescing: bool,
+    /// Queue for a connection and bound dialing to this peer instead of dialing on every pool
+    /// miss. `None`, the default, reuses an idle connection or dials immediately.
+    /// See [`crate::connectors::admission`]. It is not part of the connection reuse key: peers
+    /// with and without it share pooled connections, and a released connection goes to any
+    /// waiter for the same `reuse_hash`.
+    ///
+    /// A waiting request stops waiting for a client that has gone only when its caller drops
+    /// it, as pingora-proxy does for HTTP/1-only peers when the request has no cache fill to
+    /// complete; see the module docs.
+    ///
+    /// **Note:** This field is unstable and may be removed or changed in future versions.
+    pub connect_admission: Option<ConnectAdmission>,
     /// use Arc because Clone is required but not allowed in trait object
     pub tracer: Option<Tracer>,
     /// A custom L4 connector to use to establish new L4 connections
@@ -584,6 +620,43 @@ pub struct PeerOptions {
     #[cfg(feature = "openssl_derived")]
     #[derivative(Debug = "ignore")]
     pub upstream_tls_handshake_complete_hook: Option<HandshakeCompleteHook>,
+    /// Hook run once after the upstream's certificate chain is verified, with the result of that
+    /// verification and the store context holding the chain.
+    ///
+    /// The hook runs once with the final verdict, which includes the checks BoringSSL makes after
+    /// the leaf, such as name constraints and policies. [`X509StoreContextRef::chain`] holds the
+    /// whole built chain, leaf first, when the chain verified, and the chain built so far when it
+    /// did not. The hook can only reject: returning `false` fails a verified chain, and returning
+    /// `true` cannot accept one that failed. To report why it rejected, set an error with
+    /// [`X509StoreContextRef::set_error`] before returning `false`; otherwise
+    /// `X509_V_ERR_APPLICATION_VERIFICATION` is reported.
+    ///
+    /// It runs inside the TLS library's verify callback. A panic in the hook is caught, logged and
+    /// treated as a rejection, unless the binary is built with `panic = "abort"`, in which case it
+    /// aborts the process.
+    ///
+    /// When certificate verification is off (`verify_cert` is false or the SNI is empty) it still
+    /// runs, but its result cannot fail the handshake.
+    ///
+    /// It runs during each full handshake when the server's certificate arrives, before the
+    /// server has proven it holds the certificate's key, so being called does not mean the
+    /// handshake will succeed. It does not run for resumed sessions, on renegotiation, or for
+    /// connections reused from the pool. It is not part of the connection reuse key either, so a
+    /// pooled connection established without it, or with another hook, can be reused for this
+    /// peer and skip it. For [`HttpPeer`], use a distinct `group_key` to keep them apart.
+    ///
+    /// The connector's TLS context must have been built by this crate's
+    /// [`TransportConnector`](crate::connectors::TransportConnector), which installs the
+    /// context-wide callback that runs this hook; connecting with a hook through a context
+    /// without it fails rather than skipping the hook.
+    ///
+    /// Currently only enabled for BoringSSL.
+    ///
+    /// [`X509StoreContextRef::chain`]: crate::tls::x509::X509StoreContextRef::chain
+    /// [`X509StoreContextRef::set_error`]: crate::tls::x509::X509StoreContextRef::set_error
+    #[cfg(feature = "boringssl")]
+    #[derivative(Debug = "ignore")]
+    pub upstream_tls_cert_verify_hook: Option<CertVerifyHook>,
 }
 
 impl PeerOptions {
@@ -624,12 +697,17 @@ impl PeerOptions {
             curves: None,
             second_keyshare: true, // default true and noop when not using PQ curves
             tcp_fast_open: false,
+            tls_write_coalescing: false,
+            connect_admission: None,
             tracer: None,
             custom_l4: None,
             upstream_tcp_sock_tweak_hook: None,
             proxy_digest_user_data_hook: None,
             #[cfg(feature = "openssl_derived")]
             upstream_tls_handshake_complete_hook: None,
+            #[cfg(feature = "openssl_derived")]
+            #[cfg(feature = "boringssl")]
+            upstream_tls_cert_verify_hook: None,
         }
     }
 
@@ -734,10 +812,23 @@ impl HttpPeer {
     }
 
     /// Create a new [`HttpPeer`] with the given socket address and TLS settings.
-    pub fn new<A: ToInetSocketAddrs>(address: A, tls: bool, sni: String) -> Self {
-        let mut addrs_iter = address.to_socket_addrs().unwrap(); //TODO: handle error
+    ///
+    /// `address` is anything that implements [`ToSocketAddrs`](std::net::ToSocketAddrs).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SocketError`] if `address` cannot be converted to a socket address, for
+    /// example because it is malformed or its hostname does not resolve.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `address` converts successfully but yields no socket addresses.
+    pub fn new<A: ToInetSocketAddrs>(address: A, tls: bool, sni: String) -> Result<Self> {
+        let mut addrs_iter = address
+            .to_socket_addrs()
+            .or_err(SocketError, "invalid address")?;
         let addr = addrs_iter.next().unwrap();
-        Self::new_from_sockaddr(SocketAddr::Inet(addr), tls, sni)
+        Ok(Self::new_from_sockaddr(SocketAddr::Inet(addr), tls, sni))
     }
 
     /// Create a new [`HttpPeer`] with the given path to Unix domain socket and TLS settings.
@@ -776,14 +867,22 @@ impl HttpPeer {
     }
 
     /// Create a new [`HttpPeer`] with client certificate and key for mutual TLS.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`HttpPeer::new`].
+    ///
+    /// # Panics
+    ///
+    /// Panics under the same conditions as [`HttpPeer::new`].
     pub fn new_mtls<A: ToInetSocketAddrs>(
         address: A,
         sni: String,
         client_cert_key: Arc<CertKey>,
-    ) -> Self {
-        let mut peer = Self::new(address, true, sni);
+    ) -> Result<Self> {
+        let mut peer = Self::new(address, true, sni)?;
         peer.client_cert_key = Some(client_cert_key);
-        peer
+        Ok(peer)
     }
 
     fn peer_hash(&self) -> u64 {
@@ -827,6 +926,18 @@ impl Hash for HttpPeer {
         self.options.h2_max_header_list_size.hash(state);
         self.options.curves.hash(state);
         self.options.second_keyshare.hash(state);
+        // fixed on the TLS stream when the connection is made
+        self.options.tls_write_coalescing.hash(state);
+        // Peers share connections, and the HTTP/1.1 preference the connector learns, only within
+        // one ALPN class:
+        // - HTTP: the minimum HTTP version the ALPN allows. H1 and H2H1 are both 1, so a peer that
+        //   allows HTTP/1.1 keeps its hash when it is switched to HTTP/1.1 only. HTTP/2-only (2,
+        //   e.g. gRPC) is a class of its own.
+        // - Custom: the protocol itself, so different custom protocols do not share connections.
+        match &self.options.alpn {
+            ALPN::Custom(custom) => (0u8, custom).hash(state),
+            alpn => (1u8, alpn.get_min_http_version()).hash(state),
+        }
     }
 }
 
@@ -971,5 +1082,68 @@ mod tests {
         assert!(!policy.strip_connection_nominated);
         assert!(!policy.reject_malformed_connection_nominations);
         assert_eq!(policy.h1_upgrade, H1UpgradePolicy::Preserve);
+    }
+
+    /// A connection keeps the write coalescing it was made with, so a peer that changes the
+    /// setting must not reuse it.
+    #[test]
+    fn peers_differing_in_tls_write_coalescing_do_not_share_connections() {
+        let peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        let mut coalescing = peer.clone();
+        coalescing.options.tls_write_coalescing = true;
+        assert_ne!(peer.reuse_hash(), coalescing.reuse_hash());
+    }
+
+    /// An HTTP/2-only peer must not share connections with a peer that allows HTTP/1.1.
+    #[test]
+    fn h2_only_peers_do_not_share_connections_with_peers_that_allow_h1() {
+        let mut h2_or_h1 = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        h2_or_h1.options.set_http_version(2, 1);
+        let mut h2_only = h2_or_h1.clone();
+        h2_only.options.set_http_version(2, 2);
+
+        assert_ne!(h2_or_h1.reuse_hash(), h2_only.reuse_hash());
+    }
+
+    /// Switching a peer that allows HTTP/2 and HTTP/1.1 to HTTP/1.1 only, as a retry after an
+    /// HTTP/2 downgrade does, keeps its reuse hash, so the retry still finds its HTTP/1.1
+    /// connections and its learned preference.
+    #[test]
+    fn switching_a_peer_from_h2h1_to_h1_keeps_its_reuse_hash() {
+        let mut peer = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        peer.options.set_http_version(2, 1);
+        let h2_or_h1_hash = peer.reuse_hash();
+        peer.options.set_http_version(1, 1);
+
+        assert_eq!(peer.reuse_hash(), h2_or_h1_hash);
+    }
+
+    /// Peers with different custom ALPN protocols, or with a custom protocol and an HTTP one, do
+    /// not share connections.
+    #[test]
+    fn peers_with_different_custom_alpns_do_not_share_connections() {
+        use crate::protocols::tls::CustomALPN;
+
+        let mut custom_a = HttpPeer::new("127.0.0.1:443", true, "pingora.org".into()).unwrap();
+        custom_a.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-a".to_vec()));
+        let mut custom_b = custom_a.clone();
+        custom_b.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-b".to_vec()));
+        let mut same_as_a = custom_a.clone();
+        same_as_a.options.alpn = ALPN::Custom(CustomALPN::new(b"proto-a".to_vec()));
+        let mut h1_only = custom_a.clone();
+        h1_only.options.set_http_version(1, 1);
+
+        assert_ne!(custom_a.reuse_hash(), custom_b.reuse_hash());
+        assert_eq!(custom_a.reuse_hash(), same_as_a.reuse_hash());
+        assert_ne!(custom_a.reuse_hash(), h1_only.reuse_hash());
+    }
+
+    #[test]
+    fn basic_peers_differing_in_tls_write_coalescing_do_not_share_connections() {
+        let mut peer = BasicPeer::new("127.0.0.1:443");
+        peer.sni = "pingora.org".into();
+        let mut coalescing = peer.clone();
+        coalescing.options.tls_write_coalescing = true;
+        assert_ne!(peer.reuse_hash(), coalescing.reuse_hash());
     }
 }

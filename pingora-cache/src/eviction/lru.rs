@@ -124,7 +124,8 @@ impl<const N: usize> Manager<N> {
             .serialize_seq(Some(nodes.len()))
             .or_err(InternalError, "fail to serialize node")?;
         for node in nodes {
-            seq.serialize_element(&node).unwrap(); // write to vec, safe
+            seq.serialize_element(&node)
+                .or_err(InternalError, "fail to write to vec")?;
         }
 
         seq.end().or_err(InternalError, "when serializing LRU")?;
@@ -530,6 +531,21 @@ mod test {
         lru.access(&key2, 2, until);
         assert!(lru.peek(&key1));
         assert!(lru.peek(&key2));
+    }
+
+    #[test]
+    fn test_peek_does_not_promote() {
+        let lru = Manager::<1>::with_capacity(4, 10);
+        let until = SystemTime::now(); // unused value as a placeholder
+
+        let key1 = CacheKey::new("a", "1").to_compact();
+        lru.admit(key1.clone(), 1, until);
+        let key2 = CacheKey::new("b", "1").to_compact();
+        lru.admit(key2, 1, until);
+
+        // key1 is the least recently used and a peek must leave it there
+        assert!(lru.peek(&key1));
+        assert_eq!(lru.peek_lru(0).unwrap(), CacheEntryKey::key_only(key1));
     }
 
     #[test]

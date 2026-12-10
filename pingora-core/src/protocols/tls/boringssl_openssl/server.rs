@@ -66,8 +66,10 @@ pub async fn handshake_with_callback<S: IO>(
         let recovered_client = tls_stream
             .get_socket_digest()
             .and_then(|d| d.peer_addr().and_then(|a| a.as_inet().copied()));
+        let downstream_fd = tls_stream.get_ref().id();
         // safety: we do hold a mut ref of tls_stream
         let ssl_mut = unsafe { ext::ssl_mut(tls_stream.ssl()) };
+        ext::set_downstream_fd(ssl_mut, downstream_fd);
         if let Some(addr) = recovered_client {
             crate::protocols::tls::client_addr_ex::set(ssl_mut, addr);
         }
@@ -188,6 +190,7 @@ mod tests {
         #[async_trait]
         impl TlsAccept for Callback {
             async fn certificate_callback(&self, ssl: &mut TlsRef) -> () {
+                assert_eq!(ext::get_downstream_fd(ssl), Some(0));
                 assert_eq!(
                     ssl.servername(ssl::NameType::HOST_NAME).unwrap(),
                     "pingora.org"

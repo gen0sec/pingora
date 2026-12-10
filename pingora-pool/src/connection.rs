@@ -20,10 +20,11 @@ use parking_lot::Mutex;
 use pingora_timeout::{sleep, timeout};
 use std::collections::HashMap;
 use std::io;
+use std::ops::DerefMut;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::{oneshot, watch, Notify, OwnedMutexGuard};
+use tokio::sync::{oneshot, watch, Notify};
 
 use super::lru::Lru;
 use futures::FutureExt;
@@ -138,7 +139,7 @@ impl<T> PoolNode<T> {
     /// an exclusive (write) lock before actually removing the node from the parent
     /// pool HashMap. A false-negative simply defers cleanup to the next opportunity;
     /// a false-positive is largely mitigated by the re-check (see
-    /// [`ConnectionPool::try_remove_empty_node`] for residual race-window analysis).
+    /// `ConnectionPool::try_remove_empty_node` for residual race-window analysis).
     pub fn is_empty(&self) -> bool {
         // Check the lock-free queue first (cheap atomic load) to avoid acquiring
         // the mutex in the common case where connections are present.
@@ -206,6 +207,8 @@ impl<S> ConnectionPool<S> {
     ///
     /// Holding the guard through [`PoolNode::insert`] prevents empty-node cleanup
     /// from removing the map entry between looking it up and repopulating it.
+    // Connection admission in pingora-core relies on this insert holding the shard write lock
+    // and on `get` looking up under the shard read lock: see `Admission::counters` there.
     fn insert_pool_connection(&self, key: GroupKey, id: ID, connection: PoolConnection<S>) {
         let pool_node = self
             .pools
@@ -319,10 +322,13 @@ impl<S> ConnectionPool<S> {
     ///
     /// If the connection is reused via [Self::get()] or being evicted, this function will just exit.
     ///
+    /// `connection` is a guard that gives exclusive access to the connection while it is polled.
+    /// It is dropped when this function returns.
+    ///
     /// Returns `true` if the connection was evicted from the pool, and `false` otherwise.
     pub async fn idle_poll<Stream>(
         &self,
-        connection: OwnedMutexGuard<Stream>,
+        connection: impl DerefMut<Target = Stream>,
         meta: &ConnectionMeta,
         timeout: Option<Duration>,
         notify_evicted: Arc<Notify>,
@@ -439,7 +445,7 @@ impl<S> ConnectionPool<S> {
 }
 
 async fn read_with_timeout<S>(
-    mut connection: OwnedMutexGuard<S>,
+    mut connection: impl DerefMut<Target = S>,
     timeout_duration: Option<Duration>,
 ) -> io::Result<usize>
 where
@@ -1004,6 +1010,20 @@ mod tests {
         // Drain all items via get_any
         while node.get_any().is_some() {}
         assert!(node.is_empty(), "node should be empty after draining all");
+    }
+
+    #[test]
+    fn test_pool_node_remove_keeps_other_hot_queue_items() {
+        let node: PoolNode<String> = PoolNode::new();
+        node.insert(1, "v1".to_string());
+        node.insert(2, "v2".to_string());
+        node.insert(3, "v3".to_string());
+
+        // 1 and 2 sit ahead of 3 in the hot queue
+        assert_eq!(node.remove(3).as_deref(), Some("v3"));
+        assert_eq!(node.remove(1).as_deref(), Some("v1"));
+        assert_eq!(node.remove(2).as_deref(), Some("v2"));
+        assert!(node.is_empty());
     }
 
     #[tokio::test]

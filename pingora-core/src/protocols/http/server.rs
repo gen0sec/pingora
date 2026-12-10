@@ -23,9 +23,10 @@ use super::HttpTask;
 use crate::custom_session;
 use crate::protocols::{Digest, SocketAddr, Stream};
 use bytes::{Bytes, BytesMut};
+use futures::FutureExt;
 use http::HeaderValue;
 use http::{header::AsHeaderName, HeaderMap};
-use pingora_error::{Error, Result};
+use pingora_error::{Error, ErrorType, Result};
 use pingora_http::{RequestHeader, ResponseHeader};
 use std::any::Any;
 use std::time::Duration;
@@ -52,7 +53,39 @@ impl ReusableHttpStream {
     }
 }
 
+/// Why [`Session::downstream_gone`] or [`Session::wait_downstream_gone`] found that the client is
+/// gone.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownstreamGone {
+    /// The client closed its side of the connection.
+    Closed,
+    /// The connection or session was reset or failed.
+    Reset,
+    /// The client sent `RST_STREAM` for the HTTP/2 stream, with any reason including
+    /// `NO_ERROR`, or a subrequest's client dropped its response receiver. Not necessarily
+    /// abnormal: it only means the client stopped waiting.
+    StreamReset,
+    /// The client sent data that this session cannot use, such as an HTTP/1 next request
+    /// before this response with pipelining disabled. HTTP/1 keeps the data and does not reuse
+    /// the connection. The client can still be connected.
+    UnexpectedData,
+}
+
+impl DownstreamGone {
+    /// Maps an error from the idle read of `read_body_or_idle`.
+    pub(crate) fn from_idle_error(error: &Error) -> Self {
+        match error.etype() {
+            ErrorType::ConnectionClosed => Self::Closed,
+            ErrorType::ConnectError => Self::UnexpectedData,
+            _ => Self::Reset,
+        }
+    }
+}
+
 /// HTTP server session object for both HTTP/1.x and HTTP/2
+// One Session per request, so boxing SessionV1 would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum Session<CS = ()>
 where
     CS: SessionCustom,
@@ -119,6 +152,15 @@ where
 
     /// Whether the session is Custom
     pub fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    /// Whether an upgraded session should keep polling after request-body completion.
+    ///
+    /// Custom transports can use the idle poll to observe an out-of-band reset after
+    /// request EOF. HTTP/1 and subrequest sessions must leave the completed request
+    /// unpolled because their idle read can treat a valid half-close as a disconnect.
+    pub fn poll_after_upgrade(&self) -> bool {
         matches!(self, Self::Custom(_))
     }
 
@@ -378,6 +420,15 @@ where
         }
     }
 
+    /// Set the maximum number of fields accepted in an HTTP/1 request head.
+    ///
+    /// This is a no-op for non-HTTP/1 sessions.
+    pub fn set_h1_header_count_limit(&mut self, limit: super::v1::HeaderLimit) {
+        if let Self::H1(session) = self {
+            session.set_header_count_limit(limit);
+        }
+    }
+
     /// Set user-defined context to carry across requests on the same keepalive connection.
     ///
     /// Only applicable for HTTP/1.x connections; noop for h2, subrequest, and custom sessions.
@@ -557,6 +608,20 @@ where
         }
     }
 
+    /// Whether the whole response is written: a final (non-1xx) header went out, nothing
+    /// remains queued, and the body is complete by its framing.
+    ///
+    /// For H2 this is when END_STREAM was sent. A custom session reports it through
+    /// [`super::custom::server::Session::is_response_complete`].
+    pub fn is_response_complete(&self) -> bool {
+        match self {
+            Self::H1(s) => s.is_response_complete(),
+            Self::H2(s) => s.is_response_complete(),
+            Self::Subrequest(s) => s.is_response_complete(),
+            Self::Custom(s) => s.is_response_complete(),
+        }
+    }
+
     /// Give up the http session abruptly.
     ///
     /// This is a failure path: the response is abandoned mid-message, so each
@@ -602,6 +667,18 @@ where
             Self::H1(s) => s.is_body_done(),
             Self::H2(s) => s.is_body_done(),
             Self::Subrequest(s) => s.is_body_done(),
+            Self::Custom(s) => s.is_body_done(),
+        }
+    }
+
+    /// Whether the request body has ended successfully for transports with explicit framing.
+    /// For H1 and subrequests, a read error can make `is_body_done()` true without completing
+    /// the declared body. H2 and custom sessions retain their existing completion contract.
+    pub fn is_body_complete(&mut self) -> bool {
+        match self {
+            Self::H1(s) => s.is_body_complete(),
+            Self::H2(s) => s.is_body_done(),
+            Self::Subrequest(s) => s.is_body_complete(),
             Self::Custom(s) => s.is_body_done(),
         }
     }
@@ -767,6 +844,41 @@ where
         }
     }
 
+    /// Checks one time if the client is gone. This function does not wait and does not read
+    /// request data: for HTTP/2, subrequest and custom sessions, it polls the session's wait one
+    /// time and drops it.
+    ///
+    /// It applies the rules of [`Self::wait_downstream_gone`] to what the session shows now. If
+    /// the check does not find that the client is gone, it returns `None`. It ignores Tokio's
+    /// cooperative budget, so a task that has spent its budget still gets an answer.
+    pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
+        match self {
+            Self::H1(s) => s.downstream_gone(),
+            Self::H2(s) => s.downstream_gone(),
+            Self::Subrequest(s) => s.downstream_gone(),
+            // `now_or_never` polls the session's wait one time and drops it if it is pending.
+            // The wait may poll resources that count against the budget.
+            Self::Custom(s) => tokio::task::unconstrained(s.wait_downstream_gone()).now_or_never(),
+        }
+    }
+
+    /// Waits until the client is gone. It never returns for a client that stays, and dropping
+    /// the future is safe.
+    ///
+    /// For the rules of each session type, see
+    /// [`super::v1::server::HttpSession::wait_downstream_gone`],
+    /// [`super::v2::server::HttpSession::wait_downstream_gone`],
+    /// [`super::subrequest::server::HttpSession::wait_downstream_gone`] and
+    /// [`super::custom::server::Session::wait_downstream_gone`].
+    pub async fn wait_downstream_gone(&mut self) -> DownstreamGone {
+        match self {
+            Self::H1(s) => s.wait_downstream_gone().await,
+            Self::H2(s) => s.wait_downstream_gone().await,
+            Self::Subrequest(s) => s.wait_downstream_gone().await,
+            Self::Custom(s) => s.wait_downstream_gone().await,
+        }
+    }
+
     pub fn as_http1(&self) -> Option<&SessionV1> {
         match self {
             Self::H1(s) => Some(s),
@@ -825,10 +937,7 @@ where
     pub async fn write_continue_response(&mut self) -> Result<()> {
         match self {
             Self::H1(s) => s.write_continue_response().await,
-            Self::H2(s) => s.write_response_header(
-                Box::new(ResponseHeader::build(100, Some(0)).unwrap()),
-                false,
-            ),
+            Self::H2(s) => s.write_continue_response(),
             Self::Subrequest(s) => s.write_continue_response().await,
             // TODO(slava): is there any write_continue_response calls?
             Self::Custom(s) => {
@@ -1175,11 +1284,152 @@ mod tests {
         assert_eq!(*shutdown_calls.lock().unwrap(), ["abandon(shutdown)"]);
     }
 
+    /// Reads `request` into an HTTP/1 session with proxy tasks enabled. The returned client end
+    /// holds only 64 bytes and is not read, so a larger response header write stays pending.
+    async fn h1_session_with_backpressured_client(
+        request: &str,
+    ) -> (Session, tokio::io::DuplexStream) {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(64);
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut session = Session::new_http1(Box::new(server));
+        assert!(session.read_request().await.unwrap());
+        session.set_proxy_tasks_enabled(true);
+        (session, client)
+    }
+
+    fn response_with_large_header(status: u16, content_length: usize) -> Box<ResponseHeader> {
+        let mut response = ResponseHeader::build(status, None).unwrap();
+        response
+            .insert_header("content-length", content_length)
+            .unwrap();
+        response
+            .insert_header("x-padding", "p".repeat(1024))
+            .unwrap();
+        Box::new(response)
+    }
+
+    /// Queues `tasks`, cancels their write while the header is still pending, then lets the
+    /// client read and finishes the write, returning `is_response_complete` at both points.
+    async fn response_complete_around_pending_header_write(
+        request: &str,
+        tasks: Vec<HttpTask>,
+    ) -> (bool, bool) {
+        use futures::FutureExt;
+        use tokio::io::AsyncReadExt;
+
+        let (mut session, mut client) = h1_session_with_backpressured_client(request).await;
+        for task in tasks {
+            session.send_downstream_proxy_task(task);
+        }
+        assert!(session
+            .write_downstream_proxy_tasks()
+            .now_or_never()
+            .is_none());
+        assert!(session.has_pending_downstream_proxy_tasks());
+        let while_pending = session.as_http1().unwrap().is_response_complete();
+
+        let client_reads = tokio::spawn(async move {
+            let mut sink = [0u8; 256];
+            while client.read(&mut sink).await.unwrap() > 0 {}
+        });
+        assert!(session.write_downstream_proxy_tasks().await.unwrap());
+        let after_write = session.as_http1().unwrap().is_response_complete();
+        drop(session);
+        client_reads.await.unwrap();
+        (while_pending, after_write)
+    }
+
+    async fn assert_header_only_response_completes_when_written(
+        request: &str,
+        response: Box<ResponseHeader>,
+    ) {
+        let (while_pending, after_write) = response_complete_around_pending_header_write(
+            request,
+            vec![HttpTask::Header(response, true)],
+        )
+        .await;
+        assert!(
+            !while_pending,
+            "response complete before the header was written"
+        );
+        assert!(after_write, "response not complete after it was written");
+    }
+
+    #[tokio::test]
+    async fn response_is_complete_only_after_a_pending_head_response() {
+        assert_header_only_response_completes_when_written(
+            "HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+            response_with_large_header(200, 5),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn response_is_complete_only_after_a_pending_304_response() {
+        assert_header_only_response_completes_when_written(
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            response_with_large_header(304, 5),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn response_is_complete_only_after_a_pending_empty_response() {
+        assert_header_only_response_completes_when_written(
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            response_with_large_header(200, 0),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn response_is_complete_only_after_a_pending_response_with_a_body() {
+        let (while_pending, after_write) = response_complete_around_pending_header_write(
+            "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+            vec![
+                HttpTask::Header(response_with_large_header(200, 5), false),
+                HttpTask::Body(Some(Bytes::from_static(b"hello")), true),
+            ],
+        )
+        .await;
+        assert!(!while_pending);
+        assert!(after_write);
+    }
+
+    /// The default wait of a custom session ends when its idle read fails after the wait starts,
+    /// but only once the body is read.
+    #[tokio::test]
+    async fn custom_default_wait_uses_the_idle_read() {
+        for body_done in [true, false] {
+            let (close, idle_close) = tokio::sync::oneshot::channel::<()>();
+            let mut custom = ProxyTaskCustom::new();
+            custom.body_done = body_done;
+            custom.idle_close = Some(idle_close);
+            let mut session = Session::new_custom(custom);
+            assert_eq!(session.downstream_gone(), None);
+            // `join!` polls the wait before the client leaves.
+            let (gone, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(200), session.wait_downstream_gone()),
+                async move { drop(close) }
+            );
+            if body_done {
+                assert_eq!(gone.unwrap(), DownstreamGone::Closed);
+            } else {
+                assert!(gone.is_err(), "the wait ended before the body: {gone:?}");
+            }
+        }
+    }
+
     struct ProxyTaskCustom {
         header: RequestHeader,
         enabled: bool,
         tasks: Vec<HttpTask>,
         shutdown_calls: Arc<Mutex<Vec<String>>>,
+        body_done: bool,
+        /// The idle read fails with `ConnectionClosed` once the sender drops.
+        idle_close: Option<tokio::sync::oneshot::Receiver<()>>,
     }
 
     impl ProxyTaskCustom {
@@ -1189,6 +1439,8 @@ mod tests {
                 enabled: false,
                 tasks: Vec::new(),
                 shutdown_calls: Arc::new(Mutex::new(Vec::new())),
+                body_done: false,
+                idle_close: None,
             }
         }
 
@@ -1313,7 +1565,7 @@ mod tests {
         }
 
         fn is_body_done(&mut self) -> bool {
-            unreachable!("not used by proxy task dispatch test")
+            self.body_done
         }
 
         async fn finish(&mut self) -> Result<()> {
@@ -1325,7 +1577,12 @@ mod tests {
         }
 
         async fn read_body_or_idle(&mut self, _no_body_expected: bool) -> Result<Option<Bytes>> {
-            unreachable!("not used by proxy task dispatch test")
+            let close = self
+                .idle_close
+                .as_mut()
+                .expect("the test sets an idle close");
+            let _ = close.await;
+            Error::e_explain(ErrorType::ConnectionClosed, "the client closed")
         }
 
         fn body_bytes_sent(&self) -> usize {

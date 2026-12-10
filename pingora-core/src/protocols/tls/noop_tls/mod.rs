@@ -101,6 +101,14 @@ pub mod listeners {
         pub async fn tls_handshake<S: AsyncRead + AsyncWrite>(&self, _: S) -> Result<SslStream<S>> {
             unimplemented!("No tls feature was specified")
         }
+
+        pub(crate) async fn tls_handshake_checked<S: AsyncRead + AsyncWrite, E>(
+            &self,
+            _: S,
+            _: impl FnOnce(&S) -> Result<(), E>,
+        ) -> Result<SslStream<S>, E> {
+            unimplemented!("No tls feature was specified")
+        }
     }
 }
 
@@ -114,7 +122,8 @@ pub mod stream {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     use crate::protocols::{
-        GetProxyDigest, GetSocketDigest, GetTimingDigest, Peek, Shutdown, Ssl, UniqueID,
+        GetProxyDigest, GetSocketDigest, GetTimingDigest, GetTransportState, Peek, Shutdown, Ssl,
+        TransportState, UniqueID,
     };
 
     /// A TLS session over a stream.
@@ -197,6 +206,12 @@ pub mod stream {
 
     impl<S> GetSocketDigest for SslStream<S> {
         fn get_socket_digest(&self) -> Option<std::sync::Arc<crate::protocols::SocketDigest>> {
+            None
+        }
+    }
+
+    impl<S> GetTransportState for SslStream<S> {
+        fn get_transport_state(&self) -> Option<TransportState> {
             None
         }
     }

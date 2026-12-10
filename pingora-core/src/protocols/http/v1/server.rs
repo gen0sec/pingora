@@ -17,6 +17,7 @@
 use bstr::ByteSlice;
 use bytes::Bytes;
 use bytes::{BufMut, BytesMut};
+use futures::FutureExt;
 use http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
 use http::HeaderValue;
 use http::{header, header::AsHeaderName, Method, Version};
@@ -24,7 +25,10 @@ use log::{debug, trace, warn};
 use once_cell::sync::Lazy;
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use pingora_error::{Error, ErrorType::*, OrErr, Result};
-use pingora_http::{IntoCaseHeaderName, RequestHeader, ResponseHeader};
+use pingora_http::{h1::HeaderLimit, IntoCaseHeaderName, RequestHeader, ResponseHeader};
+use pingora_http_parser::{
+    parse_request, Error as ParseError, HeaderStorage, Status as ParseStatus,
+};
 use pingora_timeout::timeout;
 use regex::bytes::Regex;
 use std::any::Any;
@@ -36,10 +40,10 @@ use super::body::{BodyReader, BodyWriter};
 use super::common::*;
 use super::header::HeaderWriter;
 use crate::protocols::http::{
-    authority::validate_request_authority, body_buffer::FixedBuffer, date, HttpTask,
-    ReusableHttpStream,
+    authority::validate_request_authority, body_buffer::FixedBuffer, date, DownstreamGone,
+    HttpTask, ReusableHttpStream,
 };
-use crate::protocols::{Digest, SocketAddr, Stream};
+use crate::protocols::{Digest, SocketAddr, Stream, TransportState, TransportWait};
 use crate::utils::{BufRef, KVRef};
 
 /// Tracks which writer is currently processing a task.
@@ -148,20 +152,24 @@ pub struct HttpSession {
     /// Defaults to false. Can be enabled via [`set_pipelining_enabled`](Self::set_pipelining_enabled).
     /// See [`Self::set_pipelining_enabled`] for RFC 9112 §9.3.2 semantics.
     pipelining_enabled: bool,
+    /// Maximum number of fields accepted in the HTTP/1 request head.
+    header_limit: HeaderLimit,
     /// Pipelined bytes from the previous request on the same keep-alive connection,
     /// to be parsed as the start of this session's request. Consumed on the first
     /// call to [`Self::read_request`]. Set via [`Self::set_pipelined_prefix`] after
     /// the previous session's [`BodyReader::take_body_overread`] yielded bytes.
     pipelined_prefix: Option<BytesMut>,
-    /// Set once the idle-branch of [`Self::read_body_or_idle`] has read the
-    /// first bytes of a pipelined next request and pushed them onto the body
-    /// reader's overread surface. Further idle polls on the same request
-    /// return pending instead of re-reading the stream, so the body-pump
-    /// `tokio::select!` loop can exit via its other branches while the
-    /// stashed bytes travel through `reuse()` +
-    /// [`super::super::HttpPersistentSettings`] into the next session.
+    /// Set once the idle-branch of [`Self::read_body_or_idle`] has read early
+    /// data after the request body and pushed it onto the body reader's
+    /// overread surface. Further idle polls on the same request do not
+    /// re-read the stream. With pipelining enabled they return pending, so
+    /// the body-pump `tokio::select!` loop can exit via its other branches
+    /// while the stashed bytes travel through `reuse()` +
+    /// [`super::super::HttpPersistentSettings`] into the next session. With
+    /// pipelining disabled they return the same `ConnectError`, and `reuse()`
+    /// refuses the connection because of the stashed bytes.
     /// Scoped narrowly so it cannot affect FIN / `abort_on_close` semantics.
-    pipelined_idle_bytes_stashed: bool,
+    idle_bytes_stashed: bool,
     /// Set when this session continues a keep-alive connection that already served a request.
     reused: bool,
 }
@@ -211,8 +219,9 @@ impl HttpSession {
             abort_on_close: true,
             proxy_tasks_enabled: false,
             pipelining_enabled: false,
+            header_limit: HeaderLimit::default(),
             pipelined_prefix: None,
-            pipelined_idle_bytes_stashed: false,
+            idle_bytes_stashed: false,
             reused: false,
         }
     }
@@ -339,11 +348,10 @@ impl HttpSession {
 
             // Use loop as GOTO to retry escaped request buffer, not a real loop
             loop {
-                let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-                let mut req = httparse::Request::new(&mut headers);
-                let parsed = parse_req_buffer(&mut req, &buf);
+                let mut storage = HeaderStorage::new();
+                let parsed = parse_request(&mut storage, &buf, self.header_limit);
                 match parsed {
-                    HeaderParseState::Complete(s) => {
+                    Ok(ParseStatus::Complete(s, req)) => {
                         self.raw_header = Some(BufRef(0, s));
 
                         // We have the header name and values we parsed to be just 0 copy Bytes
@@ -352,19 +360,18 @@ impl HttpSession {
                         // `KVRef`s to record the offset of each piece of data, drop `req`, convert
                         // buf, the do the 0 copy update
                         let base = buf.as_ptr() as usize;
-                        let mut header_refs = Vec::<KVRef>::with_capacity(req.headers.len());
+                        let mut header_refs = Vec::<KVRef>::with_capacity(req.header_count());
                         // Note: req.headers has the correct number of headers
                         // while header_refs doesn't as it is still empty
-                        let _num_headers = populate_headers(base, &mut header_refs, req.headers);
+                        let _num_headers = populate_headers(base, &mut header_refs, req.headers());
 
                         let mut request_header = Box::new(RequestHeader::build(
-                            req.method.unwrap_or(""),
-                            // we path httparse to allow unsafe bytes in the str
-                            req.path.unwrap_or("").as_bytes(),
-                            Some(req.headers.len()),
+                            req.method().unwrap_or(""),
+                            req.path_bytes().unwrap_or_default(),
+                            Some(req.header_count()),
                         )?);
 
-                        request_header.set_version(match req.version {
+                        request_header.set_version(match req.version() {
                             Some(1) => Version::HTTP_11,
                             Some(0) => Version::HTTP_10,
                             _ => Version::HTTP_09,
@@ -426,7 +433,7 @@ impl HttpSession {
                         self.request_header = Some(request_header);
 
                         self.body_reader.reinit();
-                        self.pipelined_idle_bytes_stashed = false;
+                        self.idle_bytes_stashed = false;
                         self.response_written = None;
                         self.respect_keepalive();
 
@@ -438,11 +445,11 @@ impl HttpSession {
 
                         return Ok(Some(s));
                     }
-                    HeaderParseState::Partial => {
+                    Ok(ParseStatus::Partial) => {
                         break; /* continue the read loop */
                     }
-                    HeaderParseState::Invalid(e) => match e {
-                        httparse::Error::Token | httparse::Error::Version => {
+                    Err(e) => match e {
+                        ParseError::Token | ParseError::Version => {
                             // URI escaping rebuilds the current header. Detach any request body or
                             // pipelined suffix first so normalization never copies queued requests.
                             // `separator_start` is the index of the blank line itself, so the
@@ -593,14 +600,16 @@ impl HttpSession {
     /// Read the request body. `Ok(None)` when there is no (more) body to read.
     pub async fn read_body_bytes(&mut self) -> Result<Option<Bytes>> {
         let read = self.read_body().await?;
-        Ok(read.map(|b| {
+        let bytes = read.map(|b| {
             let bytes = Bytes::copy_from_slice(self.get_body(&b));
             self.body_bytes_read += bytes.len();
             if let Some(buffer) = self.retry_buffer.as_mut() {
                 buffer.write_to_buffer(&bytes);
             }
             bytes
-        }))
+        });
+        self.body_reader.release_completed_buf();
+        Ok(bytes)
     }
 
     async fn do_read_body(&mut self) -> Result<Option<BufRef>> {
@@ -649,6 +658,13 @@ impl HttpSession {
     pub fn is_body_done(&mut self) -> bool {
         self.init_body_reader();
         self.body_reader.body_done()
+    }
+
+    /// Whether the request body reached its framing-defined end without an error.
+    /// A premature EOF makes `is_body_done()` true but leaves this false.
+    pub fn is_body_complete(&mut self) -> bool {
+        self.init_body_reader();
+        self.body_reader.body_complete()
     }
 
     /// Whether the request has an empty body
@@ -716,6 +732,17 @@ impl HttpSession {
     /// either side (a close_notify) ends the whole connection.
     pub fn tunnel_supports_half_close(&self) -> bool {
         supports_tunnel_half_close(&self.underlying_stream)
+    }
+
+    /// Whether the whole response is written: a final (non-1xx) header went out, no queued
+    /// proxy task remains, and the body is complete by its framing (its `Content-Length` is
+    /// satisfied or the body has been finished).
+    pub fn is_response_complete(&self) -> bool {
+        self.response_written
+            .as_ref()
+            .is_some_and(|header| !header.status.is_informational())
+            && !self.has_pending_proxy_tasks()
+            && self.body_writer.finished()
     }
 
     /// `Some(true)` if the this is a successful upgrade
@@ -1100,6 +1127,11 @@ impl HttpSession {
         self.pipelining_enabled = enabled;
     }
 
+    /// Set the maximum number of fields accepted in the request head.
+    pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
+        self.header_limit = limit;
+    }
+
     /// Set pipelined bytes to be parsed as the start of this session's request.
     ///
     /// Called by the proxy layer when continuing a keep-alive connection whose
@@ -1372,20 +1404,22 @@ impl HttpSession {
                 }
                 return std::future::pending().await;
             }
-            // When pipelining is enabled and an earlier idle read already
-            // stashed the next request's bytes as overread, any further
-            // poll of this function on the same request must not read
-            // the stream again (the proxy's body-pump `select!` loop
-            // will call back into here repeatedly until its other
-            // branches resolve the request). Go straight to pending.
-            // `abort_on_close` and the FIN handling above stay untouched
-            // — this branch is exclusive to the pipelining case where
-            // bytes (not FIN) arrived on the idle poll.
-            // The same holds for CONNECT bytes stashed before the response below.
-            if self.pipelined_idle_bytes_stashed
-                && (self.pipelining_enabled || self.connect_tunnel_allowed())
-            {
-                return std::future::pending().await;
+            // When an earlier idle read already stashed early data as
+            // overread, any further poll of this function on the same
+            // request must not read the stream again (the proxy's
+            // body-pump `select!` loop will call back into here
+            // repeatedly until its other branches resolve the request).
+            // With pipelining enabled, go straight to pending; without
+            // it, return the same error again. The same holds for CONNECT
+            // bytes stashed before the response below. `abort_on_close` and
+            // the FIN handling above stay untouched — this branch is
+            // exclusive to the case where bytes (not FIN) arrived on the
+            // idle poll.
+            if self.idle_bytes_stashed {
+                if self.pipelining_enabled || self.connect_tunnel_allowed() {
+                    return std::future::pending().await;
+                }
+                return Error::e_explain(ConnectError, "Sent data after end of body");
             }
             // XXX: account for upgraded body reader change, if the read half split from the write half
             let (probe, read) = self
@@ -1419,10 +1453,17 @@ impl HttpSession {
                 // from the (empty) preread body and drop the stashed bytes.
                 self.init_body_reader();
                 self.body_reader.push_body_overread(&probe[..read]);
-                self.pipelined_idle_bytes_stashed = true;
+                self.idle_bytes_stashed = true;
                 debug!("early CONNECT tunnel bytes stashed as overread ({read} bytes)");
                 std::future::pending().await
-            } else if self.pipelining_enabled {
+            } else if !self.pipelining_enabled {
+                // Keep the byte as overread, as with pipelining, so that it is
+                // not lost and `reuse()` refuses the connection.
+                self.body_reader.push_body_overread(&probe[..read]);
+                self.idle_bytes_stashed = true;
+                self.set_keepalive(None);
+                Error::e_explain(ConnectError, "Sent data after end of body")
+            } else {
                 // The read bytes are the start of a pipelined next
                 // request on this keep-alive connection (RFC 9112
                 // §9.3.2). Stash them on the body reader's overread
@@ -1446,11 +1487,9 @@ impl HttpSession {
                 // flag prevents later idle polls for this request from
                 // reading the stream again.
                 self.body_reader.push_body_overread(&probe[..read]);
-                self.pipelined_idle_bytes_stashed = true;
+                self.idle_bytes_stashed = true;
                 debug!("pipelined request bytes stashed as overread ({read} bytes)");
                 std::future::pending().await
-            } else {
-                Error::e_explain(ConnectError, "Sent data after end of body")
             }
         } else {
             self.read_body_bytes().await
@@ -1460,6 +1499,73 @@ impl HttpSession {
     /// Whether the client has half-closed the TCP connection.
     pub fn is_half_closed(&self) -> bool {
         self.half_closed
+    }
+
+    /// Checks once, without waiting, whether the client has left. It applies the rules of
+    /// [`Self::wait_downstream_gone`] to the state the stream shows now, and does not allocate.
+    /// A close or reset that the I/O driver has not processed yet is missed. It ignores Tokio's
+    /// cooperative budget, so a task that has spent its budget still gets an answer.
+    pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
+        let body_done = self.is_body_done();
+        let state = self.underlying_stream.get_transport_state();
+        match gone_check(state, body_done, self.abort_on_close) {
+            GoneCheck::Gone(gone) => Some(gone),
+            GoneCheck::IdleRead => {
+                // The read counts against Tokio's cooperative budget, which would make a task
+                // that spent it miss the answer.
+                let error = tokio::task::unconstrained(self.read_body_or_idle(true))
+                    .now_or_never()?
+                    .err()?;
+                Some(DownstreamGone::from_idle_error(&error))
+            }
+            GoneCheck::WatchForReset | GoneCheck::Undecided => None,
+        }
+    }
+
+    /// Waits until the client has left. It never returns for a client that stays.
+    ///
+    /// On TCP and Unix sockets, with or without TLS, this waits on the socket without reading
+    /// data from the socket:
+    ///
+    /// - A reset means the client is gone.
+    /// - A close means the client is gone only after pingora has read the whole request body,
+    ///   and only if [`Self::set_abort_on_close`] is on (the default). Before then, pingora
+    ///   cannot tell whether the client sent the whole body.
+    /// - Once data waits to be read, or the client closed while the close does not count, only a
+    ///   reset is seen: the socket cannot wait for a close alone while data waits. A TLS client
+    ///   that closes cleanly is in this case, since its `close_notify` waits unread before the
+    ///   TCP close, although [`Self::downstream_gone`] sees that close.
+    /// - A TLS `close_notify` is not seen unless the TCP connection also closes.
+    ///
+    /// On other streams, this reads, and only after the request body is read. If the client sent
+    /// more data, pingora keeps the byte it read as overread. With pipelining off, the connection
+    /// is then not reused, and this returns [`DownstreamGone::UnexpectedData`].
+    ///
+    /// Dropping the future is safe.
+    pub async fn wait_downstream_gone(&mut self) -> DownstreamGone {
+        // Nothing reads the body while this borrows the session.
+        let body_done = self.is_body_done();
+        let abort_on_close = self.abort_on_close;
+        let stream = &self.underlying_stream;
+        let state = stream.wait_transport_state(TransportWait::Readable).await;
+        let mut check = gone_check(state, body_done, abort_on_close);
+        if matches!(check, GoneCheck::WatchForReset) {
+            // TODO: this misses a close behind unread data, such as a TLS `close_notify` and then
+            // a FIN, and a close after a read that left the socket's readable flag set with
+            // nothing queued, as TLS over an unbuffered stream can. The I/O driver still records
+            // the close, so checking `get_transport_state()` again on a timer would find both.
+            let state = stream.wait_transport_state(TransportWait::Error).await;
+            check = gone_check(state, body_done, abort_on_close);
+        }
+        match check {
+            GoneCheck::Gone(gone) => gone,
+            GoneCheck::IdleRead => match self.read_body_or_idle(true).await {
+                Err(error) => DownstreamGone::from_idle_error(&error),
+                // The idle read returns only errors.
+                Ok(_) => std::future::pending().await,
+            },
+            GoneCheck::WatchForReset | GoneCheck::Undecided => std::future::pending().await,
+        }
     }
 
     /// Return the raw bytes of the request header.
@@ -1609,6 +1715,10 @@ impl HttpSession {
     pub async fn reuse(mut self) -> Result<Option<ReusableHttpStream>> {
         if !self.will_keepalive() {
             debug!("HTTP shutdown connection");
+            // TODO: linger after the shutdown when request body bytes are unread: keep reading and
+            // discarding them until the client closes or a short timeout passes. Closing with
+            // unread bytes makes the kernel send a reset, which can destroy the response before
+            // the client reads it (RFC 9112 section 9.6).
             self.shutdown().await;
             Ok(None)
         } else {
@@ -1968,35 +2078,6 @@ fn escape_illegal_request_line(buf: &BytesMut) -> Option<BytesMut> {
 }
 
 #[inline]
-fn parse_req_buffer<'buf>(
-    req: &mut httparse::Request<'_, 'buf>,
-    buf: &'buf [u8],
-) -> HeaderParseState {
-    use httparse::Result;
-
-    #[cfg(feature = "patched_http1")]
-    fn parse<'buf>(req: &mut httparse::Request<'_, 'buf>, buf: &'buf [u8]) -> Result<usize> {
-        req.parse_unchecked(buf)
-    }
-
-    #[cfg(not(feature = "patched_http1"))]
-    fn parse<'buf>(req: &mut httparse::Request<'_, 'buf>, buf: &'buf [u8]) -> Result<usize> {
-        req.parse(buf)
-    }
-
-    let res = match parse(req, buf) {
-        Ok(s) => s,
-        Err(e) => {
-            return HeaderParseState::Invalid(e);
-        }
-    };
-    match res {
-        httparse::Status::Complete(s) => HeaderParseState::Complete(s),
-        _ => HeaderParseState::Partial,
-    }
-}
-
-#[inline]
 fn http_resp_header_to_buf(
     resp: &ResponseHeader,
     buf: &mut BytesMut,
@@ -2026,6 +2107,34 @@ fn http_resp_header_to_buf(
 
     buf.put_slice(CRLF);
     Ok(())
+}
+
+/// What a transport state shows about the client, by the rules that
+/// [`HttpSession::downstream_gone`] and [`HttpSession::wait_downstream_gone`] share.
+enum GoneCheck {
+    Gone(DownstreamGone),
+    /// The stream cannot tell its state, and the body is read: only a read can tell.
+    IdleRead,
+    /// The client is still here as far as can be told. There is data to read, or a close that
+    /// does not count yet; either stays readable, so only a reset can show more.
+    WatchForReset,
+    /// The stream cannot tell its state, and the body is not read yet.
+    Undecided,
+}
+
+/// Applies the rules of [`HttpSession::wait_downstream_gone`] to `state`.
+fn gone_check(state: Option<TransportState>, body_done: bool, abort_on_close: bool) -> GoneCheck {
+    match state {
+        Some(TransportState::Reset) => GoneCheck::Gone(DownstreamGone::Reset),
+        // A close counts only once the whole body is read, since only then can pingora tell
+        // that the client sent all of it.
+        Some(TransportState::Closed) if abort_on_close && body_done => {
+            GoneCheck::Gone(DownstreamGone::Closed)
+        }
+        Some(TransportState::Open | TransportState::Closed) => GoneCheck::WatchForReset,
+        None if body_done => GoneCheck::IdleRead,
+        None => GoneCheck::Undecided,
+    }
 }
 
 #[cfg(test)]
@@ -3126,6 +3235,39 @@ mod tests_stream {
         assert_eq!(res, BufRef::new(0, 3));
         assert_eq!(http_stream.body_reader.body_state, ParseState::Complete(3));
         assert_eq!(input3, http_stream.get_body(&res));
+    }
+
+    #[tokio::test]
+    async fn read_request_with_raised_header_count_limit() {
+        let mut input = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n".to_vec();
+        for i in 0..4095 {
+            input.extend_from_slice(format!("x-{i}: value-{i}\r\n").as_bytes());
+        }
+        input.extend_from_slice(b"\r\n");
+
+        let mock_io = Builder::new().read(&input).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_count_limit(HeaderLimit::Limited(4096));
+        session.read_request().await.unwrap();
+
+        assert_eq!(session.req_header().headers.len(), 4096);
+        assert_eq!(session.req_header().headers["x-4094"], "value-4094");
+    }
+
+    #[tokio::test]
+    async fn default_header_count_limit_is_preserved() {
+        let mut input = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n".to_vec();
+        for i in 0..256 {
+            input.extend_from_slice(format!("x-{i}: value\r\n").as_bytes());
+        }
+        input.extend_from_slice(b"\r\n");
+
+        let mock_io = Builder::new().read(&input).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        let error = session.read_request().await.unwrap_err();
+
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+        assert!(error.to_string().contains("too many headers"));
     }
 
     #[tokio::test]
@@ -4781,6 +4923,7 @@ mod test_pipelining {
 
         let mut s = HttpSession::new(Box::new(mock_io));
         // Leave pipelining at the default (off).
+        s.set_server_keepalive(Some(60));
         s.read_request().await.unwrap();
         let _ = s.read_body_bytes().await.unwrap();
         assert!(s.is_body_done());
@@ -4794,6 +4937,15 @@ mod test_pipelining {
             pingora_error::ErrorType::ConnectError,
             "non-adopter callers must still see ConnectError on surplus idle bytes"
         );
+        // The byte is kept, and the connection is not reused.
+        assert_eq!(s.body_reader.get_body_overread().unwrap(), b"G");
+        assert!(!s.will_keepalive());
+        // A later call does not read again: the drained mock would return EOF, which is
+        // `ConnectionClosed`.
+        let err = s.read_body_or_idle(true).await.unwrap_err();
+        assert_eq!(*err.etype(), pingora_error::ErrorType::ConnectError);
+        s.set_server_keepalive(Some(60));
+        assert!(s.reuse().await.unwrap().is_none());
     }
 
     /// End-to-end: session A finishes with overread, bytes are extracted,
@@ -5042,5 +5194,221 @@ mod test_pipelining {
         }
 
         assert!(prefix.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_downstream_gone {
+    use super::*;
+    use crate::protocols::l4::stream::Stream as L4Stream;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use tokio_test::io::Builder;
+
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+    const POST: &[u8] = b"POST / HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 4\r\n\r\n";
+    const UPGRADE_GET: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: pingora.org\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n";
+
+    /// The check reads the socket's readiness, so these use real sockets.
+    async fn tcp_session(request: &[u8]) -> (HttpSession, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        client.write_all(request).await.unwrap();
+        let stream: L4Stream = server.into();
+        let mut s = HttpSession::new(Box::new(stream));
+        s.read_request().await.unwrap();
+        (s, client)
+    }
+
+    /// Wait until the I/O driver has seen `state` on the session's socket.
+    async fn wait_for_transport(s: &HttpSession, state: TransportState) {
+        timeout(Duration::from_secs(5), async {
+            while s.underlying_stream.get_transport_state() != Some(state) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the transport state did not arrive");
+    }
+
+    #[tokio::test]
+    async fn counts_a_close_only_after_the_body() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        assert_eq!(s.downstream_gone(), None);
+        client.write_all(b"body").await.unwrap();
+        client.shutdown().await.unwrap();
+        wait_for_transport(&s, TransportState::Closed).await;
+        assert_eq!(s.downstream_gone(), None);
+        // Nothing was read.
+        assert_eq!(s.read_body_bytes().await.unwrap().unwrap(), &b"body"[..]);
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::Closed));
+        assert!(!s.is_half_closed());
+        s.set_abort_on_close(false);
+        assert_eq!(s.downstream_gone(), None);
+    }
+
+    #[tokio::test]
+    async fn counts_a_reset_behind_unread_body() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        client.write_all(b"bo").await.unwrap();
+        #[allow(deprecated)]
+        client.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(client);
+        wait_for_transport(&s, TransportState::Reset).await;
+        assert!(!s.is_body_done());
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::Reset));
+    }
+
+    #[tokio::test]
+    async fn reads_no_data() {
+        let (mut s, mut client) = tcp_session(GET).await;
+        client.write_all(b"GET /next").await.unwrap();
+        // Let the I/O driver see the data.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(s.downstream_gone(), None);
+        assert!(!s.body_reader.has_bytes_overread());
+        let mut next = [0u8; 9];
+        s.underlying_stream.read_exact(&mut next).await.unwrap();
+        assert_eq!(&next, b"GET /next");
+    }
+
+    #[tokio::test]
+    async fn wait_returns_when_the_client_closes() {
+        let (mut s, mut client) = tcp_session(GET).await;
+        let leave = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            client.shutdown().await.unwrap();
+        };
+        let (gone, ()) = tokio::join!(
+            timeout(Duration::from_secs(5), s.wait_downstream_gone()),
+            leave
+        );
+        assert_eq!(gone.unwrap(), DownstreamGone::Closed);
+    }
+
+    #[tokio::test]
+    async fn wait_sees_a_reset_after_unread_data() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        let leave = async {
+            client.write_all(b"bo").await.unwrap();
+            // The wait sees the data before the reset.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            #[allow(deprecated)]
+            client.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(client);
+        };
+        let (gone, ()) = tokio::join!(
+            timeout(Duration::from_secs(5), s.wait_downstream_gone()),
+            leave
+        );
+        assert_eq!(gone.unwrap(), DownstreamGone::Reset);
+        // Nothing was read.
+        assert!(!s.is_body_done());
+    }
+
+    #[tokio::test]
+    async fn wait_does_not_count_a_close_before_the_body_is_read() {
+        let (mut s, mut client) = tcp_session(POST).await;
+        client.write_all(b"bo").await.unwrap();
+        client.shutdown().await.unwrap();
+        wait_for_transport(&s, TransportState::Closed).await;
+        let waited = timeout(Duration::from_millis(100), s.wait_downstream_gone()).await;
+        assert!(waited.is_err(), "the close counted: {waited:?}");
+        assert_eq!(s.read_body_bytes().await.unwrap().unwrap(), &b"bo"[..]);
+    }
+
+    // The mock stream cannot report its state, so these use the idle read.
+
+    async fn mock_session(mock: &mut Builder) -> HttpSession {
+        let mut s = HttpSession::new(Box::new(mock.build()));
+        s.read_request().await.unwrap();
+        assert_eq!(s.underlying_stream.get_transport_state(), None);
+        s
+    }
+
+    #[tokio::test]
+    async fn idle_read_counts_a_close() {
+        let mut s = mock_session(Builder::new().read(GET)).await;
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::Closed));
+        let mut s = mock_session(Builder::new().read(GET)).await;
+        s.set_abort_on_close(false);
+        assert_eq!(s.downstream_gone(), None);
+        assert!(s.is_half_closed());
+    }
+
+    #[tokio::test]
+    async fn idle_read_answers_without_coop_budget() {
+        // A duplex stream cannot report its state either, and its reads count against the budget.
+        let (server, mut client) = tokio::io::duplex(1024);
+        client.write_all(GET).await.unwrap();
+        drop(client);
+        let mut s = HttpSession::new(Box::new(server));
+        s.read_request().await.unwrap();
+        let gone = std::future::poll_fn(|cx| {
+            while let std::task::Poll::Ready(restore) = tokio::task::coop::poll_proceed(cx) {
+                restore.made_progress();
+            }
+            assert!(!tokio::task::coop::has_budget_remaining());
+            std::task::Poll::Ready(s.downstream_gone())
+        })
+        .await;
+        assert_eq!(gone, Some(DownstreamGone::Closed));
+    }
+
+    #[tokio::test]
+    async fn idle_read_counts_a_read_error() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let mut s = mock_session(Builder::new().read(GET).read_error(reset)).await;
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::Reset));
+    }
+
+    #[tokio::test]
+    async fn idle_read_waits_for_the_body() {
+        let mut s = mock_session(Builder::new().read(POST).read(b"bo")).await;
+        assert_eq!(s.downstream_gone(), None);
+        assert_eq!(s.read_body_bytes().await.unwrap().unwrap(), &b"bo"[..]);
+    }
+
+    #[tokio::test]
+    async fn idle_read_keeps_early_data_without_pipelining() {
+        let mut s = mock_session(Builder::new().read(GET).read(b"xyz")).await;
+        s.set_server_keepalive(Some(60));
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::UnexpectedData));
+        assert_eq!(s.body_reader.get_body_overread().unwrap(), b"x");
+        assert!(!s.will_keepalive());
+        // A later call does not read again.
+        assert_eq!(s.downstream_gone(), Some(DownstreamGone::UnexpectedData));
+        let mut rest = Vec::new();
+        s.underlying_stream.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"yz");
+    }
+
+    /// With pipelining enabled, early data on an upgrade request is kept, and the upgraded body
+    /// starts with it.
+    #[tokio::test]
+    async fn idle_read_keeps_early_upgrade_data_for_the_tunnel() {
+        let mut s = mock_session(
+            Builder::new()
+                .read(UPGRADE_GET)
+                .read(b"AB")
+                .write(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                .read(b"CD"),
+        )
+        .await;
+        s.set_pipelining_enabled(true);
+        assert_eq!(s.downstream_gone(), None);
+        assert!(s.body_reader.has_bytes_overread());
+        let mut resp = ResponseHeader::build(101, None).unwrap();
+        resp.set_version(http::Version::HTTP_11);
+        s.write_response_header(Box::new(resp)).await.unwrap();
+        let mut body = Vec::new();
+        while body.len() < 4 {
+            body.extend_from_slice(&s.read_body_bytes().await.unwrap().unwrap());
+        }
+        assert_eq!(body, b"ABCD");
     }
 }
