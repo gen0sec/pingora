@@ -666,6 +666,17 @@ pub fn current_handle() -> Handle {
         .unwrap_or_else(Handle::current)
 }
 
+/// Return the [Handle] of the current worker if the current thread is a worker of a `NoSteal`
+/// runtime. Returns `None` on any other thread. It never allocates, unlike
+/// [current_no_steal_handles].
+pub fn current_no_steal_worker_handle() -> Option<Handle> {
+    CURRENT_HANDLE
+        .try_with(|slot| slot.borrow().is_some())
+        .ok()?
+        .then(Handle::try_current)?
+        .ok()
+}
+
 /// Return the [Handle] of every worker of the `NoSteal` runtime the current thread is a worker of.
 /// Returns `None` on any other thread, including the workers of a `Steal` runtime.
 pub fn current_no_steal_handles() -> Option<Box<[Handle]>> {
