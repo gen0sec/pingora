@@ -665,7 +665,18 @@ async fn take_pooled<P: Peer + Send + Sync>(
 }
 
 /// Whether `stream` is connected to the address of `peer`.
+///
+/// The address recorded at connect time answers without a syscall, when the peer can judge it.
+/// A stream with none (for example a proxy tunnel), or a peer that cannot, falls back to
+/// `getpeername`.
 fn stream_matches_peer<P: Peer>(stream: &Stream, peer: &P) -> bool {
+    if let Some(digest) = stream.get_socket_digest() {
+        if let Some(connected) = digest.peer_addr.get().and_then(|addr| addr.as_ref()) {
+            if let Some(matches) = peer.matches_addr(connected) {
+                return matches;
+            }
+        }
+    }
     #[cfg(unix)]
     {
         peer.matches_fd(stream.id())
@@ -1451,5 +1462,77 @@ mod pool_baseline_tests {
         rt.shutdown_timeout(Duration::from_secs(2));
         drop(connector);
         assert!(origin.join().unwrap(), "origin saw no EOF after shutdown");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pool_peer_check_tests {
+    use std::time::Duration;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::protocols::getpeername_calls;
+    use crate::upstreams::peer::{BasicPeer, Peer};
+
+    const SETTLE: Duration = Duration::from_millis(100);
+
+    async fn origin() -> (TcpListener, BasicPeer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        (listener, peer)
+    }
+
+    #[tokio::test]
+    async fn same_key_other_address_is_refused() {
+        let (listener_a, peer_a) = origin().await;
+        let (_listener_b, peer_b) = origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer_a).await.unwrap();
+        let _accepted = listener_a.accept().await.unwrap();
+
+        // Pooled under the key of B although it is connected to A: a key collision.
+        connector.release_stream(stream, peer_b.reuse_hash(), None);
+        tokio::time::sleep(SETTLE).await;
+        assert!(connector.reused_stream(&peer_b).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn matching_reuse_makes_no_getpeername_call() {
+        let (listener, peer) = origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let _accepted = listener.accept().await.unwrap();
+
+        connector.release_stream(stream, peer.reuse_hash(), None);
+        tokio::time::sleep(SETTLE).await;
+        let before = getpeername_calls::get();
+        assert!(connector.reused_stream(&peer).await.is_some());
+        assert_eq!(getpeername_calls::get(), before);
+    }
+
+    #[tokio::test]
+    async fn stream_without_cached_address_falls_back_to_the_syscall() {
+        let (listener_a, peer_a) = origin().await;
+        let (_listener_b, peer_b) = origin().await;
+        let connector = TransportConnector::new(None);
+        let raw = TcpStream::connect(peer_a.address().as_inet().unwrap())
+            .await
+            .unwrap();
+        let _accepted = listener_a.accept().await.unwrap();
+        let stream: Stream = Box::new(L4Stream::from(raw));
+        assert!(stream.get_socket_digest().is_none());
+
+        connector.release_stream(stream, peer_a.reuse_hash(), None);
+        tokio::time::sleep(SETTLE).await;
+        let before = getpeername_calls::get();
+        let reused = connector.reused_stream(&peer_a).await;
+        assert_eq!(getpeername_calls::get(), before + 1);
+        let stream = reused.expect("a matching stream without a cached address is reused");
+
+        // The syscall also still refuses another address under the same key.
+        connector.release_stream(stream, peer_b.reuse_hash(), None);
+        tokio::time::sleep(SETTLE).await;
+        assert!(connector.reused_stream(&peer_b).await.is_none());
     }
 }
