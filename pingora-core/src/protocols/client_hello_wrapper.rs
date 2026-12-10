@@ -314,6 +314,14 @@ impl<T: GetProxyDigest> GetProxyDigest for ClientHelloWrapper<T> {
     }
 }
 
+impl<T: crate::protocols::GetTransportState> crate::protocols::GetTransportState
+    for ClientHelloWrapper<T>
+{
+    fn get_transport_state(&self) -> Option<crate::protocols::TransportState> {
+        self.inner.get_transport_state()
+    }
+}
+
 impl<T: GetSocketDigest> GetSocketDigest for ClientHelloWrapper<T> {
     fn get_socket_digest(&self) -> Option<Arc<crate::protocols::SocketDigest>> {
         self.inner.get_socket_digest()

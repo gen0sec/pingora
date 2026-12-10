@@ -1026,7 +1026,7 @@ mod ip_literal_and_keylog_tests {
         });
         client.set_nonblocking(true).unwrap();
         let tcp = tokio::net::UnixStream::from_std(client).unwrap();
-        let mut peer = HttpPeer::new("127.0.0.1:443", true, "".to_string());
+        let mut peer = HttpPeer::new("127.0.0.1:443", true, "".to_string()).unwrap();
         peer.options.verify_cert = false;
         let connector = Connector::new(None);
         connect(tcp, &peer, None, &connector.ctx).await.unwrap();
@@ -1069,7 +1069,7 @@ mod ip_literal_and_keylog_tests {
         } else {
             format!("{host}:{port}")
         };
-        let mut peer = HttpPeer::new(addr, true, sni.to_string());
+        let mut peer = HttpPeer::new(addr, true, sni.to_string()).unwrap();
         peer.options.ca = Some(Arc::new(vec![cert.clone()].into_boxed_slice()));
         tweak(&mut peer);
         let tcp = tokio::net::TcpStream::connect((host, port)).await.unwrap();
