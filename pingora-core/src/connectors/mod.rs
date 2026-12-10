@@ -1483,6 +1483,21 @@ mod pool_peer_check_tests {
         (listener, peer)
     }
 
+    /// Waits, bounded, until a stream released under `key` is in the pool, and takes it out.
+    async fn wait_pooled(connector: &TransportConnector, key: u64) -> PooledStream {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(pooled) = connector.connection_pool.get(&key) {
+                return pooled;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stream never reached the pool"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn same_key_other_address_is_refused() {
         let (listener_a, peer_a) = origin().await;
@@ -1493,8 +1508,9 @@ mod pool_peer_check_tests {
 
         // Pooled under the key of B although it is connected to A: a key collision.
         connector.release_stream(stream, peer_b.reuse_hash(), None);
-        tokio::time::sleep(SETTLE).await;
-        assert!(connector.reused_stream(&peer_b).await.is_none());
+        let pooled = wait_pooled(&connector, peer_b.reuse_hash()).await;
+        let taken = take_pooled(pooled, &peer_b, &connector.unexpected_data_conn_count).await;
+        assert!(taken.is_none());
     }
 
     #[tokio::test]
@@ -1532,7 +1548,8 @@ mod pool_peer_check_tests {
 
         // The syscall also still refuses another address under the same key.
         connector.release_stream(stream, peer_b.reuse_hash(), None);
-        tokio::time::sleep(SETTLE).await;
-        assert!(connector.reused_stream(&peer_b).await.is_none());
+        let pooled = wait_pooled(&connector, peer_b.reuse_hash()).await;
+        let taken = take_pooled(pooled, &peer_b, &connector.unexpected_data_conn_count).await;
+        assert!(taken.is_none());
     }
 }
