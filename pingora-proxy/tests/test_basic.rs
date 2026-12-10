@@ -1447,7 +1447,6 @@ fn assert_connect_tunnel_response(resp: &[u8], tunnel_bytes: &[u8]) {
     assert_eq!(&resp[header_end..], tunnel_bytes);
 }
 
-
 #[tokio::test]
 async fn test_absolute_form_request_target_h1() {
     init_proxy().await;
