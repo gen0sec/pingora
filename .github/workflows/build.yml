@@ -15,7 +15,7 @@ jobs:
         # MSRV bumped 1.84.0 → 1.85.0 to pick up `edition = "2024"`
         # stabilization, which `proxy-protocol >= 0.5.3` requires.
         toolchain: [nightly, 1.85.0, 1.97.1]
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-8
     # Only run on "pull_request" event for external PRs. This is to avoid
     # duplicate builds for PRs created from internal branches.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
