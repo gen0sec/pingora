@@ -32,7 +32,8 @@ use super::{stream_matches_peer, test_reusable_stream};
 
 /// Streams one worker keeps idle for one reuse hash.
 pub(super) const MAX_PER_KEY: usize = 8;
-/// Streams one worker keeps idle over all reuse hashes, capped by the shared pool's size.
+/// Streams one worker keeps idle over all reuse hashes, capped by the shared pool's size. It is
+/// no total limit: idle streams of a connector add up to `pool_size + workers × min(32, pool_size)`.
 pub(super) const MAX_PER_WORKER: usize = 32;
 /// The longest a worker leaves its list unchecked. A stream the origin closed is dropped by the
 /// next check at the latest.
@@ -102,7 +103,7 @@ impl LocalIdle {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Err(stream);
         };
-        let deadline = idle_timeout.map(|t| Instant::now() + t);
+        let deadline = idle_timeout.and_then(|t| Instant::now().checked_add(t));
         let (placed, start_sweeper) = LISTS.with(|lists| {
             let mut lists = lists.borrow_mut();
             let list = match lists.iter().position(|l| l.id == self.id) {

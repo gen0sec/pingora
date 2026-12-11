@@ -2035,6 +2035,18 @@ mod local_idle_tests {
     }
 
     #[test]
+    fn a_huge_idle_timeout_does_not_panic_and_the_stream_is_reusable() {
+        on_no_steal(async {
+            let (listener, peer) = origin().await;
+            let connector = TransportConnector::new(None);
+            let (stream, _side) = connect(&connector, &listener, &peer).await;
+            connector.release_stream(stream, peer.reuse_hash(), Some(Duration::MAX));
+            assert_eq!(connector.local.len(), 1);
+            assert!(connector.reused_stream(&peer).await.is_some());
+        });
+    }
+
+    #[test]
     fn a_stream_for_another_address_is_never_returned() {
         on_no_steal(async {
             let (listener_a, peer_a) = origin().await;
