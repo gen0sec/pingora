@@ -1461,6 +1461,10 @@ mod test {
 
     #[tokio::test]
     async fn test_connection_counts_until_its_stream_drops() {
+        // The handshake reads a PROXY header while another test has the global enabled.
+        let _globals = crate::protocols::proxy_protocol::GLOBALS_TEST_LOCK
+            .lock()
+            .await;
         let stats = Arc::new(AcceptStats::default());
         let listener = build_one(
             ListenerConfig::tcp("127.0.0.1:0").accept_limits(AcceptLimits {
@@ -1560,6 +1564,10 @@ mod test {
 
     #[tokio::test]
     async fn test_max_pending_handshakes_closes_connections_over_the_limit() {
+        // The handshake reads a PROXY header while another test has the global enabled.
+        let _globals = crate::protocols::proxy_protocol::GLOBALS_TEST_LOCK
+            .lock()
+            .await;
         let stats = Arc::new(AcceptStats::default());
         let listener = build_one(
             ListenerConfig::tcp("127.0.0.1:0").accept_limits(AcceptLimits {
