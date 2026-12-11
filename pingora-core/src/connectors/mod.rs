@@ -349,8 +349,10 @@ impl TransportConnector {
         if !test_reusable_stream(&mut stream, &self.unexpected_data_conn_count) {
             return;
         }
-        // The caller's runtime watches the connection while it is idle.
-        let runtime = pingora_runtime::current_handle();
+        // A no-steal worker watches the connection on itself: `current_handle()` would pick a
+        // random worker there, and the watch's wakes would cross threads.
+        let runtime = pingora_runtime::current_no_steal_worker_handle()
+            .unwrap_or_else(pingora_runtime::current_handle);
         self.admission.release(&runtime, key, stream, idle_timeout);
     }
 
@@ -618,6 +620,8 @@ impl IdleWatch {
                 notify_close,
                 watch_use,
             } = self;
+            #[cfg(test)]
+            idle_watch_hook::record(idle_meta.connection.key);
             if pool
                 .idle_poll(
                     locked_stream,
@@ -633,6 +637,31 @@ impl IdleWatch {
                 }
             }
         });
+    }
+}
+
+/// Records which thread a connection's idle watch starts on.
+#[cfg(test)]
+mod idle_watch_hook {
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    static STARTS: Mutex<Vec<(u64, ThreadId)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(key: u64) {
+        STARTS
+            .lock()
+            .unwrap()
+            .push((key, std::thread::current().id()));
+    }
+
+    pub(super) fn thread_of(key: u64) -> Option<ThreadId> {
+        STARTS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| *t)
     }
 }
 
@@ -1551,5 +1580,137 @@ mod pool_peer_check_tests {
         let pooled = wait_pooled(&connector, peer_b.reuse_hash()).await;
         let taken = take_pooled(pooled, &peer_b, &connector.unexpected_data_conn_count).await;
         assert!(taken.is_none());
+    }
+}
+
+#[cfg(test)]
+mod idle_watch_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::upstreams::peer::{BasicPeer, Peer};
+
+    static NEXT_KEY: AtomicU64 = AtomicU64::new(0x1d1e_0000);
+
+    async fn origin() -> (TcpListener, BasicPeer) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = BasicPeer::new(&listener.local_addr().unwrap().to_string());
+        (listener, peer)
+    }
+
+    #[test]
+    fn watch_runs_on_the_releasing_worker() {
+        let rt = pingora_runtime::Runtime::new_no_steal(4, "idle-watch");
+        let handle = rt.get_handle().clone();
+        let workers = handle.block_on(async {
+            tokio::spawn(async { pingora_runtime::current_no_steal_handles().unwrap() })
+                .await
+                .unwrap()
+        });
+        assert_eq!(workers.len(), 4);
+        let mut releasers = std::collections::HashSet::new();
+        for round in 0..20 {
+            let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+            // Release from a different worker each round.
+            let worker = workers[round % workers.len()].clone();
+            let releasing = handle.block_on(async move {
+                worker
+                    .spawn(async move {
+                        let (listener, peer) = origin().await;
+                        let connector = TransportConnector::new(None);
+                        let stream = connector.new_stream(&peer).await.unwrap();
+                        let _accepted = listener.accept().await.unwrap();
+                        connector.release_stream(stream, key, None);
+                        let releasing = std::thread::current().id();
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while idle_watch_hook::thread_of(key).is_none() {
+                            assert!(Instant::now() < deadline, "the watch never started");
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        releasing
+                    })
+                    .await
+                    .unwrap()
+            });
+            assert_eq!(
+                idle_watch_hook::thread_of(key),
+                Some(releasing),
+                "round {round}: the watch left the releasing worker"
+            );
+            releasers.insert(releasing);
+        }
+        assert!(
+            releasers.len() >= 2,
+            "every release came from one worker: {releasers:?}"
+        );
+    }
+
+    /// Runs `fut` as a task of a 4-thread no-steal runtime.
+    fn on_no_steal<F>(fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let rt = pingora_runtime::Runtime::new_no_steal(4, "idle-watch");
+        rt.get_handle()
+            .block_on(async move { tokio::spawn(fut).await.unwrap() });
+    }
+
+    #[test]
+    fn origin_close_evicts_the_pooled_connection() {
+        on_no_steal(origin_close_evicts());
+    }
+
+    async fn origin_close_evicts() {
+        let (listener_a, peer_a) = origin().await;
+        let (listener_b, peer_b) = origin().await;
+        let connector = TransportConnector::new(None);
+        let stream_a = connector.new_stream(&peer_a).await.unwrap();
+        let (origin_a, _) = listener_a.accept().await.unwrap();
+        let stream_b = connector.new_stream(&peer_b).await.unwrap();
+        let (_origin_b, _) = listener_b.accept().await.unwrap();
+        connector.release_stream(stream_a, peer_a.reuse_hash(), None);
+        connector.release_stream(stream_b, peer_b.reuse_hash(), None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        drop(origin_a);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            connector
+                .connection_pool
+                .get(&peer_a.reuse_hash())
+                .is_none(),
+            "the closed connection is still pooled"
+        );
+        // Control: an open connection is still pooled.
+        assert!(connector
+            .connection_pool
+            .get(&peer_b.reuse_hash())
+            .is_some());
+    }
+
+    #[test]
+    fn idle_timeout_is_honoured() {
+        on_no_steal(idle_timeout_closes());
+    }
+
+    async fn idle_timeout_closes() {
+        let (listener, peer) = origin().await;
+        let connector = TransportConnector::new(None);
+        let stream = connector.new_stream(&peer).await.unwrap();
+        let (mut origin_side, _) = listener.accept().await.unwrap();
+        let start = Instant::now();
+        connector.release_stream(stream, peer.reuse_hash(), Some(Duration::from_millis(200)));
+        let mut buf = [0u8; 1];
+        let n = timeout(Duration::from_secs(2), origin_side.read(&mut buf))
+            .await
+            .expect("the idle stream was never closed")
+            .unwrap();
+        assert_eq!(n, 0);
+        assert!(start.elapsed() >= Duration::from_millis(180));
     }
 }
