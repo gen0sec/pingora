@@ -23,6 +23,10 @@ name = "shutdown_signal"
 harness = false
 
 [[bench]]
+name = "hook_dispatch"
+harness = false
+
+[[bench]]
 name = "sanitize_upstream_request"
 harness = false
 required-features = ["bench_internals"]
