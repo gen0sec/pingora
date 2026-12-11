@@ -50,7 +50,6 @@ pub struct MyCtx {
     tries: usize,
 }
 
-#[async_trait]
 impl ProxyHttp for MyProxy {
     type CTX = MyCtx;
     fn new_ctx(&self) -> Self::CTX {
