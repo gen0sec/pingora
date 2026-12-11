@@ -1244,6 +1244,244 @@ mod tests {
         assert_eq!(buf, b"FoO: Bar\r\nBAZ: baR\r\n");
     }
 
+    fn wire_of_request(req: &RequestHeader) -> Vec<u8> {
+        let mut buf: Vec<u8> = vec![];
+        req.header_to_h1_wire(&mut buf);
+        buf
+    }
+
+    fn wire_of_response(resp: &ResponseHeader) -> Vec<u8> {
+        let mut buf: Vec<u8> = vec![];
+        resp.header_to_h1_wire(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn insert_after_append_replaces_every_case_variant() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("FoO", "1").unwrap();
+        req.append_header("fOO", "2").unwrap();
+        req.append_header("BAZ", "3").unwrap();
+        req.append_header("Foo", "4").unwrap();
+        req.insert_header("fOo", "new").unwrap();
+        assert_eq!(wire_of_request(&req), b"fOo: new\r\nBAZ: 3\r\n");
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("FoO", "1").unwrap();
+        resp.append_header("fOO", "2").unwrap();
+        resp.append_header("BAZ", "3").unwrap();
+        resp.append_header("Foo", "4").unwrap();
+        resp.insert_header("fOo", "new").unwrap();
+        assert_eq!(wire_of_response(&resp), b"fOo: new\r\nBAZ: 3\r\n");
+    }
+
+    #[test]
+    fn clone_keeps_header_case_and_order() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Host", "h").unwrap();
+        req.append_header("X-ONE", "1").unwrap();
+        req.append_header("x-one", "2").unwrap();
+        req.append_header("uSeR-aGeNt", "ua").unwrap();
+        let copy = req.clone();
+        let expected: &[u8] = b"Host: h\r\nX-ONE: 1\r\nx-one: 2\r\nuSeR-aGeNt: ua\r\n";
+        assert_eq!(wire_of_request(&copy), expected);
+        assert!(copy.has_case());
+
+        // the copy is independent of the original
+        req.remove_header("host");
+        req.append_header("Late", "x").unwrap();
+        assert_eq!(wire_of_request(&copy), expected);
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("Host", "h").unwrap();
+        resp.append_header("X-ONE", "1").unwrap();
+        resp.append_header("x-one", "2").unwrap();
+        resp.append_header("uSeR-aGeNt", "ua").unwrap();
+        let copy = resp.clone();
+        assert_eq!(wire_of_response(&copy), expected);
+        resp.remove_header("host");
+        resp.append_header("Late", "x").unwrap();
+        assert_eq!(wire_of_response(&copy), expected);
+    }
+
+    #[test]
+    fn remove_moves_the_last_name_into_the_gap() {
+        // HeaderMap removes with swap_remove: the last name, with all of its
+        // values, takes the place of the removed one.
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("DD", "5"),
+        ] {
+            req.append_header(n, v).unwrap();
+        }
+        req.remove_header("aa");
+        assert_eq!(
+            wire_of_request(&req),
+            b"dD: 4\r\nDD: 5\r\nbB: 2\r\ncC: 3\r\n"
+        );
+        req.remove_header("bb");
+        assert_eq!(wire_of_request(&req), b"dD: 4\r\nDD: 5\r\ncC: 3\r\n");
+        req.remove_header("dd");
+        assert_eq!(wire_of_request(&req), b"cC: 3\r\n");
+
+        let mut resp = ResponseHeader::new(None);
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("DD", "5"),
+        ] {
+            resp.append_header(n, v).unwrap();
+        }
+        resp.remove_header("aa");
+        assert_eq!(
+            wire_of_response(&resp),
+            b"dD: 4\r\nDD: 5\r\nbB: 2\r\ncC: 3\r\n"
+        );
+        resp.remove_header("bb");
+        assert_eq!(wire_of_response(&resp), b"dD: 4\r\nDD: 5\r\ncC: 3\r\n");
+    }
+
+    #[test]
+    fn append_to_an_earlier_name_keeps_values_adjacent() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Aa", "1").unwrap();
+        req.append_header("bB", "2").unwrap();
+        req.append_header("aA", "3").unwrap();
+        req.append_header("Cc", "4").unwrap();
+        req.append_header("AA", "5").unwrap();
+        assert_eq!(
+            wire_of_request(&req),
+            b"Aa: 1\r\naA: 3\r\nAA: 5\r\nbB: 2\r\nCc: 4\r\n"
+        );
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("Aa", "1").unwrap();
+        resp.append_header("bB", "2").unwrap();
+        resp.append_header("aA", "3").unwrap();
+        resp.append_header("Cc", "4").unwrap();
+        resp.append_header("AA", "5").unwrap();
+        assert_eq!(
+            wire_of_response(&resp),
+            b"Aa: 1\r\naA: 3\r\nAA: 5\r\nbB: 2\r\nCc: 4\r\n"
+        );
+    }
+
+    fn mapped(
+        map: impl FnOnce(&mut dyn FnMut(HeaderNameVariant, &HeaderValue) -> Result<()>) -> Result<()>,
+    ) -> Vec<(String, String)> {
+        let mut out = vec![];
+        map(&mut |name, value| {
+            let name = match name {
+                HeaderNameVariant::Case(n) => {
+                    format!("case:{}", String::from_utf8_lossy(n.as_slice()))
+                }
+                HeaderNameVariant::Titled(n) => format!("titled:{n}"),
+            };
+            out.push((name, value.to_str().unwrap().to_string()));
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn map_reports_case_after_mutations() {
+        fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        }
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("Dd", "5"),
+        ] {
+            req.append_header(n, v).unwrap();
+        }
+        req.remove_header("aa");
+        req.insert_header("CC", "9").unwrap();
+        // c sits at the end of the entries, after d: [d, b, c]
+        let got = mapped(|f| req.map(|n, v| f(n, v)));
+        assert_eq!(
+            got,
+            pairs(&[
+                ("case:dD", "4"),
+                ("case:Dd", "5"),
+                ("case:bB", "2"),
+                ("case:CC", "9")
+            ])
+        );
+
+        let mut resp = ResponseHeader::new(None);
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("Dd", "5"),
+        ] {
+            resp.append_header(n, v).unwrap();
+        }
+        resp.remove_header("aa");
+        resp.insert_header("CC", "9").unwrap();
+        assert_eq!(mapped(|f| resp.map(|n, v| f(n, v))), got);
+
+        // without case tracking `map` reports titled or lowercase names
+        let mut plain = RequestHeader::new_no_case(None);
+        plain.append_header("CONTENT-type", "t").unwrap();
+        plain.append_header("X-Foo", "f").unwrap();
+        assert_eq!(
+            mapped(|f| plain.map(|n, v| f(n, v))),
+            pairs(&[("titled:Content-Type", "t"), ("titled:x-foo", "f")])
+        );
+    }
+
+    #[test]
+    fn too_many_headers_keep_the_error_text() {
+        fn fill(mut append: impl FnMut(String) -> Result<bool>) -> String {
+            for i in 0..40_000 {
+                if let Err(e) = append(format!("x-{i}")) {
+                    return e.to_string();
+                }
+            }
+            panic!("no overflow after 40000 distinct names");
+        }
+
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        let msg = fill(|n| req.append_header(n, "v"));
+        assert!(
+            msg.contains("header name map size overflows MAX_SIZE"),
+            "{msg}"
+        );
+        // the header is still usable
+        assert!(!wire_of_request(&req).is_empty());
+
+        let mut resp = ResponseHeader::new(None);
+        let msg = fill(|n| resp.append_header(n, "v"));
+        assert!(
+            msg.contains("header name map size overflows MAX_SIZE"),
+            "{msg}"
+        );
+        assert!(!wire_of_response(&resp).is_empty());
+
+        // without case tracking the value map reports it
+        let mut plain = RequestHeader::new_no_case(None);
+        let msg = fill(|n| plain.append_header(n, "v"));
+        assert!(
+            msg.contains("header value map size overflows MAX_SIZE"),
+            "{msg}"
+        );
+    }
+
     // These two no longer need patched_http1: the target carries no representable
     // path-and-query, so the Uri is rooted without consulting the linked http crate.
     #[test]

@@ -3255,6 +3255,38 @@ mod tests_stream {
     }
 
     #[tokio::test]
+    async fn parsed_request_keeps_name_case_through_clone_and_rewrite() {
+        let input = b"GET / HTTP/1.1\r\nHoSt: pingora.org\r\nX-One: 1\r\nx-ONE: 2\r\nUser-AGENT: t\r\nX-Two: 3\r\n\r\n";
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.read_request().await.unwrap();
+
+        let wire = |h: &RequestHeader| {
+            let mut buf: Vec<u8> = vec![];
+            h.header_to_h1_wire(&mut buf);
+            buf
+        };
+        let parsed = session.req_header();
+        let expected: &[u8] =
+            b"HoSt: pingora.org\r\nX-One: 1\r\nx-ONE: 2\r\nUser-AGENT: t\r\nX-Two: 3\r\n";
+        assert_eq!(wire(parsed), expected);
+
+        let mut copy = parsed.clone();
+        assert_eq!(wire(&copy), expected);
+
+        // rewrite the way an upstream request is prepared
+        copy.insert_header("x-one", "only").unwrap();
+        copy.remove_header("user-agent");
+        copy.append_header("X-Three", "4").unwrap();
+        assert_eq!(
+            wire(&copy),
+            b"HoSt: pingora.org\r\nx-one: only\r\nX-Two: 3\r\nX-Three: 4\r\n".as_slice()
+        );
+        // the parsed header is untouched
+        assert_eq!(wire(session.req_header()), expected);
+    }
+
+    #[tokio::test]
     async fn default_header_count_limit_is_preserved() {
         let mut input = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n".to_vec();
         for i in 0..256 {

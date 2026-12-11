@@ -25,3 +25,10 @@ pingora-http-parser = { workspace = true }
 [features]
 default = []
 patched_http1 = ["pingora-http-parser/patched_http1"]
+
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "header_case"
+harness = false
