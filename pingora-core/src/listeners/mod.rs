@@ -465,6 +465,16 @@ impl TransportStack {
         // placeholder
     }
 
+    /// A stack on a duplicate of this one's listening socket, registered with the current tokio
+    /// runtime. Everything else, including the [`EndpointLimits`], is shared with this stack.
+    #[cfg(unix)]
+    pub(crate) fn clone_for_current_runtime(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            l4: self.l4.clone_for_current_runtime()?,
+            ..self.clone()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.l4.local_addr()
@@ -1574,6 +1584,14 @@ mod test {
         assert_eq!(stats.open_connections(), 1);
         let _third_client = TcpStream::connect(addr).await.unwrap();
         assert!(listener.admit(listener.accept().await.unwrap()).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_clone_for_current_runtime_shares_the_endpoint_limits() {
+        let stack = build_one(ListenerConfig::tcp("127.0.0.1:0")).await;
+        let clone = stack.clone_for_current_runtime().unwrap();
+        assert!(Arc::ptr_eq(&stack.limits, &clone.limits));
     }
 
     /// A TLS endpoint whose handshakes run on a single offload thread.

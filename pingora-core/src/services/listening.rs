@@ -61,6 +61,16 @@ where
     connection_filter: Arc<dyn ConnectionFilter>,
 }
 
+/// Where an accepted connection is served.
+#[derive(Clone, Copy)]
+enum ConnSpawn {
+    /// On a runtime thread picked from the pool.
+    Pool,
+    /// On the thread that accepted it.
+    #[cfg(unix)]
+    Local,
+}
+
 impl<A, DS> Service<A, DS>
 where
     DS: CustomServerSession,
@@ -240,10 +250,15 @@ where
         }
     }
 
-    async fn run_endpoint(
+    async fn run_endpoint(app_logic: Arc<A>, stack: TransportStack, shutdown: ShutdownWatch) {
+        Self::run_endpoint_on(app_logic, stack, shutdown, ConnSpawn::Pool).await
+    }
+
+    async fn run_endpoint_on(
         app_logic: Arc<A>,
         mut stack: TransportStack,
         mut shutdown: ShutdownWatch,
+        spawn: ConnSpawn,
     ) {
         // the accept loop, until the system is shutting down
         loop {
@@ -274,7 +289,7 @@ where
                     };
                     let app = app_logic.clone();
                     let shutdown = shutdown.clone();
-                    current_handle().spawn(async move {
+                    let conn = async move {
                         let peer_addr = io.peer_addr();
                         match io.handshake_with_limits().await {
                             Ok(io) => Self::handle_event(io, app, shutdown).await,
@@ -295,7 +310,15 @@ where
                                 error!("Downstream handshake timeout");
                             }
                         }
-                    });
+                    };
+                    match spawn {
+                        ConnSpawn::Pool => {
+                            current_handle().spawn(conn);
+                        }
+                        ConnSpawn::Local => {
+                            tokio::spawn(conn);
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("Accept() failed {e}");
@@ -349,6 +372,48 @@ where
         let app_logic = Arc::new(app_logic);
 
         let mut handlers = Vec::new();
+
+        // Under a no-steal runtime every worker accepts on its own copy of the socket and serves
+        // what it accepts, so a connection never waits for a busy thread.
+        #[cfg(unix)]
+        if let Some(workers) = pingora_runtime::current_no_steal_handles() {
+            if listeners_per_fd > 1 {
+                info!(
+                    "listener_tasks_per_fd={listeners_per_fd} is ignored on a no-steal runtime: \
+                     every worker accepts"
+                );
+            }
+            let home = std::thread::current().id();
+            for endpoint in endpoints {
+                for worker in workers.iter() {
+                    let shutdown = shutdown.clone();
+                    let my_app_logic = app_logic.clone();
+                    let endpoint = endpoint.clone();
+                    handlers.push(worker.spawn(async move {
+                        let endpoint = if std::thread::current().id() == home {
+                            endpoint
+                        } else {
+                            match endpoint.clone_for_current_runtime() {
+                                Ok(own) => own,
+                                Err(e) => {
+                                    error!(
+                                        "Cannot duplicate the listener {} for this thread: {e}",
+                                        endpoint.as_str()
+                                    );
+                                    return;
+                                }
+                            }
+                        };
+                        Self::run_endpoint_on(my_app_logic, endpoint, shutdown, ConnSpawn::Local)
+                            .await;
+                    }));
+                }
+            }
+            futures::future::join_all(handlers).await;
+            self.listeners.cleanup();
+            app_logic.cleanup().await;
+            return;
+        }
 
         endpoints.into_iter().for_each(|endpoint| {
             for _ in 0..listeners_per_fd {
@@ -530,5 +595,277 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         endpoint.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    mod per_thread_accept {
+        use super::*;
+        use crate::listeners::AcceptLimits;
+        use crate::server::Fds;
+        use std::collections::HashSet;
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::sync::mpsc;
+        use std::thread::ThreadId;
+        use std::time::{Duration, Instant};
+
+        /// Answers each connection with the id of the thread that serves it.
+        struct WhichThread;
+
+        #[async_trait]
+        impl ServerApp for WhichThread {
+            async fn process_new(
+                self: &Arc<Self>,
+                mut session: Stream,
+                _shutdown: &ShutdownWatch,
+            ) -> Option<Stream> {
+                let mut buf = [0; 1];
+                let _ = session.read(&mut buf).await;
+                let id = format!("{:?}\n", std::thread::current().id());
+                let _ = session.write_all(id.as_bytes()).await;
+                let _ = session.flush().await;
+                None
+            }
+        }
+
+        /// A listening socket on a free port, handed to the service the way a graceful upgrade
+        /// hands it over.
+        fn listen_fds() -> (std::net::SocketAddr, ListenFds, u64) {
+            use std::os::unix::fs::MetadataExt;
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let addr = std_listener.local_addr().unwrap();
+            let inode = std::fs::metadata(format!(
+                "/proc/self/fd/{}",
+                std::os::fd::AsRawFd::as_raw_fd(&std_listener)
+            ))
+            .unwrap()
+            .ino();
+            let mut fds = Fds::new();
+            fds.add(addr.to_string(), std_listener.into_raw_fd());
+            (addr, Arc::new(parking_lot::Mutex::new(fds)), inode)
+        }
+
+        /// How many open file descriptors of this process refer to the socket.
+        fn fds_of_socket(inode: u64) -> usize {
+            let want = format!("socket:[{inode}]");
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+                .filter(|l| l.to_str() == Some(want.as_str()))
+                .count()
+        }
+
+        struct Running {
+            runtime: pingora_runtime::Runtime,
+            handles: Box<[tokio::runtime::Handle]>,
+            shutdown: tokio::sync::watch::Sender<bool>,
+            done: mpsc::Receiver<()>,
+            addr: std::net::SocketAddr,
+            inode: u64,
+        }
+
+        fn start<A>(
+            app: A,
+            threads: usize,
+            per_fd: usize,
+            listener: Option<AcceptLimits>,
+        ) -> Running
+        where
+            A: ServerApp + Send + Sync + 'static,
+        {
+            let runtime = pingora_runtime::Runtime::new_no_steal(threads, "listening-test");
+            let (addr, fds, inode) = listen_fds();
+            let mut service = Service::<A>::new("test".to_string(), app);
+            match listener {
+                Some(limits) => service
+                    .add_listener(ListenerConfig::tcp(addr.to_string()).accept_limits(limits)),
+                None => service.add_tcp(&addr.to_string()),
+            }
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let (done_tx, done) = mpsc::channel();
+            let (handles_tx, handles_rx) = mpsc::channel();
+            runtime.get_handle().spawn(async move {
+                let _ = handles_tx.send(pingora_runtime::current_no_steal_handles());
+                service.start_service(Some(fds), shutdown_rx, per_fd).await;
+                let _ = done_tx.send(());
+            });
+            let handles = handles_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .expect("the service runs on a no-steal worker");
+            Running {
+                runtime,
+                handles,
+                shutdown,
+                done,
+                addr,
+                inode,
+            }
+        }
+
+        fn wait_until(what: &str, cond: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        impl Running {
+            fn wait_for_accept_tasks(&self) {
+                wait_until("an accept task on every worker", || {
+                    self.handles
+                        .iter()
+                        .all(|h| h.metrics().num_alive_tasks() >= 1)
+                });
+                wait_until("every socket", || {
+                    fds_of_socket(self.inode) == self.handles.len()
+                });
+            }
+
+            fn finish(self) {
+                self.shutdown.send(true).unwrap();
+                self.done.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(fds_of_socket(self.inode), 0);
+                self.runtime.shutdown_timeout(Duration::from_secs(1));
+            }
+        }
+
+        fn request(addr: std::net::SocketAddr) -> std::io::Result<String> {
+            let mut c = std::net::TcpStream::connect(addr)?;
+            c.set_read_timeout(Some(Duration::from_secs(5)))?;
+            c.write_all(b"x")?;
+            let mut out = String::new();
+            c.read_to_string(&mut out)?;
+            Ok(out)
+        }
+
+        #[test]
+        fn no_steal_runs_an_accept_task_on_every_worker() {
+            let r = start(WhichThread, 4, 1, None);
+            r.wait_for_accept_tasks();
+            r.finish();
+        }
+
+        #[test]
+        fn no_steal_serves_every_connection_on_the_only_free_worker() {
+            let r = start(WhichThread, 4, 1, None);
+            r.wait_for_accept_tasks();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+            for h in r.handles[..3].iter() {
+                let release_rx = release_rx.clone();
+                let started_tx = started_tx.clone();
+                h.spawn(async move {
+                    let _ = started_tx.send(());
+                    // Holds the worker thread: nothing else runs on it meanwhile.
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(15));
+                });
+            }
+            for _ in 0..3 {
+                started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let mut served: HashSet<String> = HashSet::new();
+            for _ in 0..20 {
+                served.insert(request(r.addr).expect("served by the free worker"));
+            }
+            assert_eq!(served.len(), 1, "{served:?}");
+            drop(release_tx);
+            r.finish();
+        }
+
+        #[test]
+        fn no_steal_serves_each_connection_on_the_thread_that_accepted_it() {
+            let r = start(WhichThread, 4, 1, None);
+            r.wait_for_accept_tasks();
+            let mut threads: HashSet<String> = HashSet::new();
+            for _ in 0..200 {
+                threads.insert(request(r.addr).unwrap());
+            }
+            let workers: HashSet<ThreadId> = {
+                let (tx, rx) = mpsc::channel();
+                for h in r.handles.iter() {
+                    let tx = tx.clone();
+                    h.spawn(async move {
+                        let _ = tx.send(std::thread::current().id());
+                    });
+                }
+                drop(tx);
+                (0..4)
+                    .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+                    .collect()
+            };
+            let workers: HashSet<String> = workers.iter().map(|t| format!("{t:?}\n")).collect();
+            assert!(!threads.is_empty());
+            assert!(threads.is_subset(&workers), "{threads:?} {workers:?}");
+            r.finish();
+        }
+
+        #[test]
+        fn no_steal_ignores_listener_tasks_per_fd() {
+            let r = start(WhichThread, 4, 4, None);
+            r.wait_for_accept_tasks();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(fds_of_socket(r.inode), 4);
+            r.finish();
+        }
+
+        #[test]
+        fn accept_limits_are_shared_across_workers() {
+            let stats = Arc::new(AcceptStats::default());
+            let r = start(
+                HoldUntilByte,
+                4,
+                1,
+                Some(AcceptLimits {
+                    max_connections: Some(1),
+                    stats: Some(stats.clone()),
+                    ..Default::default()
+                }),
+            );
+            r.wait_for_accept_tasks();
+            let mut first = std::net::TcpStream::connect(r.addr).unwrap();
+            wait_until("the first connection", || stats.open_connections() == 1);
+            for _ in 0..8 {
+                let mut extra = std::net::TcpStream::connect(r.addr).unwrap();
+                extra
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut buf = [0; 1];
+                assert!(matches!(extra.read(&mut buf), Ok(0) | Err(_)));
+            }
+            assert_eq!(stats.closed_at_connection_limit(), 8);
+            first.write_all(b"x").unwrap();
+            r.finish();
+        }
+
+        #[test]
+        fn steal_mode_still_honours_listener_tasks_per_fd() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let (addr, fds, inode) = listen_fds();
+            let mut service = Service::<WhichThread>::new("test".to_string(), WhichThread);
+            service.add_tcp(&addr.to_string());
+            let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+            let join = rt.spawn(async move {
+                service.start_service(Some(fds), shutdown_rx, 3).await;
+            });
+            wait_until("the listener", || fds_of_socket(inode) == 1);
+            assert!(request(addr).unwrap().starts_with("ThreadId"));
+            assert_eq!(fds_of_socket(inode), 1);
+            shutdown.send(true).unwrap();
+            rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), join).await })
+                .unwrap()
+                .unwrap();
+            assert_eq!(fds_of_socket(inode), 0);
+        }
     }
 }

@@ -666,6 +666,15 @@ pub fn current_handle() -> Handle {
         .unwrap_or_else(Handle::current)
 }
 
+/// Return the [Handle] of every worker of the `NoSteal` runtime the current thread is a worker of.
+/// Returns `None` on any other thread, including the workers of a `Steal` runtime.
+pub fn current_no_steal_handles() -> Option<Box<[Handle]>> {
+    CURRENT_HANDLE
+        .try_with(|slot| slot.borrow().as_ref()?.get().cloned())
+        .ok()
+        .flatten()
+}
+
 type Control = (Sender<Duration>, JoinHandle<()>);
 type Pools = Arc<OnceCell<Box<[Handle]>>>;
 
@@ -842,6 +851,49 @@ fn test_no_steal_shutdown() {
     });
     assert_eq!(ret, 1);
 
+    rt.shutdown_timeout(Duration::from_secs(1));
+}
+
+#[test]
+fn test_current_no_steal_handles_lists_every_worker() {
+    use std::collections::HashSet;
+    use std::sync::mpsc;
+
+    let rt = Runtime::new_no_steal(4, "test");
+    let handle = rt.get_handle();
+    let (tx, rx) = mpsc::channel();
+    handle.spawn(async move {
+        let _ = tx.send(current_no_steal_handles());
+    });
+    let handles = rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("a worker of a no-steal runtime lists the pool");
+    assert_eq!(handles.len(), 4);
+
+    let (tx, rx) = mpsc::channel();
+    for h in handles.iter() {
+        let tx = tx.clone();
+        h.spawn(async move {
+            let _ = tx.send(std::thread::current().id());
+        });
+    }
+    let ids: HashSet<_> = (0..4)
+        .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4);
+    rt.shutdown_timeout(Duration::from_secs(1));
+}
+
+#[test]
+fn test_current_no_steal_handles_is_none_off_a_no_steal_worker() {
+    assert!(current_no_steal_handles().is_none());
+
+    let rt = Runtime::new_steal(2, "test");
+    let got = rt
+        .get_handle()
+        .block_on(async { current_no_steal_handles().is_none() });
+    assert!(got);
     rt.shutdown_timeout(Duration::from_secs(1));
 }
 

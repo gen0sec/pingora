@@ -16,7 +16,7 @@
 
 use std::io;
 #[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
 use tokio::net::TcpListener;
@@ -81,6 +81,26 @@ impl Listener {
         }
     }
 
+    /// Duplicate the listening socket and register the duplicate with the current tokio runtime.
+    ///
+    /// The duplicate shares the original's listening socket, so a connection is accepted by
+    /// exactly one of them. It is close-on-exec. It MUST be called from within a tokio runtime.
+    #[cfg(unix)]
+    pub(crate) fn clone_for_current_runtime(&self) -> io::Result<Listener> {
+        match self {
+            Self::Tcp(l) => {
+                let std_l = std::net::TcpListener::from(l.as_fd().try_clone_to_owned()?);
+                std_l.set_nonblocking(true)?;
+                TcpListener::from_std(std_l).map(Listener::Tcp)
+            }
+            Self::Unix(l) => {
+                let std_l = std::os::unix::net::UnixListener::from(l.as_fd().try_clone_to_owned()?);
+                std_l.set_nonblocking(true)?;
+                UnixListener::from_std(std_l).map(Listener::Unix)
+            }
+        }
+    }
+
     /// Accept a connection from the listening endpoint
     pub async fn accept(&self) -> io::Result<Stream> {
         match &self {
@@ -115,5 +135,58 @@ impl Listener {
                 s
             }),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod test {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    fn close_on_exec(fd: &impl AsRawFd) -> bool {
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        flags & libc::FD_CLOEXEC != 0
+    }
+
+    #[tokio::test]
+    async fn a_cloned_listener_accepts_on_the_same_socket() {
+        let original: Listener = TcpListener::bind("127.0.0.1:0").await.unwrap().into();
+        let addr = original.local_addr().unwrap();
+        let clone = original.clone_for_current_runtime().unwrap();
+
+        assert_eq!(clone.local_addr(), Some(addr));
+        assert_ne!(clone.as_raw_fd(), original.as_raw_fd());
+        assert!(close_on_exec(&clone));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let accepted = clone.accept().await.unwrap();
+        assert!(accepted.get_socket_digest().is_some());
+
+        // The original stays registered and accepts after the clone is gone.
+        drop(clone);
+        let _client = TcpStream::connect(addr).await.unwrap();
+        original.accept().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cloned_unix_listener_accepts_on_the_same_socket() {
+        let dir = std::env::temp_dir().join(format!("pingora-clone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("l.sock");
+        let original: Listener = UnixListener::bind(&path).unwrap().into();
+        let clone = original.clone_for_current_runtime().unwrap();
+        assert!(close_on_exec(&clone));
+
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        clone.accept().await.unwrap();
+
+        drop(clone);
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        original.accept().await.unwrap();
+        drop(original);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

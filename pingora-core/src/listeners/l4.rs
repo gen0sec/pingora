@@ -429,6 +429,18 @@ impl ListenerEndpoint {
         self.listen_addr.as_ref()
     }
 
+    /// An endpoint on a duplicate of this one's listening socket, registered with the current
+    /// tokio runtime. See [`Listener::clone_for_current_runtime`].
+    #[cfg(unix)]
+    pub(crate) fn clone_for_current_runtime(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            listen_addr: self.listen_addr.clone(),
+            listener: Arc::new(self.listener.clone_for_current_runtime()?),
+            #[cfg(feature = "connection_filter")]
+            connection_filter: self.connection_filter.clone(),
+        })
+    }
+
     /// Return the local address this endpoint is bound to.
     ///
     /// Useful when the listener was bound to port 0 (OS-assigned) to
