@@ -412,9 +412,29 @@ impl ConnSockReusable for SocketAddr {
     }
 }
 
+/// Counts the `getpeername` calls of the pool peer check on the current thread.
+#[cfg(all(test, unix))]
+pub(crate) mod getpeername_calls {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn get() -> usize {
+        CALLS.with(Cell::get)
+    }
+}
+
 #[cfg(unix)]
 impl ConnFdReusable for Path {
     fn check_fd_match<V: AsRawFd>(&self, fd: V) -> bool {
+        #[cfg(test)]
+        getpeername_calls::record();
         let fd = fd.as_raw_fd();
         match getpeername::<UnixAddr>(fd) {
             Ok(peer) => match UnixAddr::new(self) {
@@ -443,6 +463,8 @@ impl ConnFdReusable for Path {
 #[cfg(unix)]
 impl ConnFdReusable for InetSocketAddr {
     fn check_fd_match<V: AsRawFd>(&self, fd: V) -> bool {
+        #[cfg(test)]
+        getpeername_calls::record();
         let fd = fd.as_raw_fd();
         match getpeername::<SockaddrStorage>(fd) {
             Ok(peer) => {

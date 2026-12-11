@@ -258,6 +258,15 @@ pub trait Peer: Display + Clone {
             .unwrap_or_default()
     }
 
+    /// Whether a connection that was established to `connected` is a connection to this peer,
+    /// judged from the address recorded at connect time and without a syscall.
+    ///
+    /// `None` means this peer cannot tell, and the caller asks the socket through
+    /// [Self::matches_fd]. A peer that overrides `matches_fd` MUST keep the default.
+    fn matches_addr(&self, _connected: &SocketAddr) -> Option<bool> {
+        None
+    }
+
     #[cfg(unix)]
     fn matches_fd<V: AsRawFd>(&self, fd: V) -> bool {
         self.address().check_fd_match(fd)
@@ -386,6 +395,10 @@ impl Peer for BasicPeer {
 
     fn get_peer_options(&self) -> Option<&PeerOptions> {
         Some(&self.options)
+    }
+
+    fn matches_addr(&self, connected: &SocketAddr) -> Option<bool> {
+        Some(&self._address == connected)
     }
 }
 
@@ -985,6 +998,19 @@ impl Peer for HttpPeer {
 
     fn get_proxy(&self) -> Option<&Proxy> {
         self.proxy.as_ref()
+    }
+
+    fn matches_addr(&self, connected: &SocketAddr) -> Option<bool> {
+        #[cfg(unix)]
+        if let Some(proxy) = self.get_proxy() {
+            return Some(
+                connected
+                    .as_unix()
+                    .and_then(|addr| addr.as_pathname())
+                    .is_some_and(|path| path == &*proxy.next_hop),
+            );
+        }
+        Some(self.address() == connected)
     }
 
     #[cfg(unix)]
