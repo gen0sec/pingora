@@ -828,6 +828,153 @@ mod tests {
         request
     }
 
+    const SANITISED_NAMES: [&str; 10] = [
+        "connection",
+        "upgrade",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "keep-alive",
+        "proxy-connection",
+        "http2-settings",
+    ];
+
+    fn all_policies() -> Vec<HttpUpstreamRequestPolicy> {
+        let mut policies = Vec::new();
+        for strip_hop_by_hop in [false, true] {
+            for strip_connection_nominated in [false, true] {
+                for reject_malformed_connection_nominations in [false, true] {
+                    for h1_upgrade in [
+                        H1UpgradePolicy::Preserve,
+                        H1UpgradePolicy::WebSocketOnly,
+                        H1UpgradePolicy::Deny,
+                    ] {
+                        policies.push(HttpUpstreamRequestPolicy {
+                            strip_hop_by_hop,
+                            strip_connection_nominated,
+                            reject_malformed_connection_nominations,
+                            h1_upgrade,
+                        });
+                    }
+                }
+            }
+        }
+        policies
+    }
+
+    fn wire(req: &RequestHeader) -> Vec<u8> {
+        let mut buf = Vec::new();
+        req.header_to_h1_wire(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn each_sanitised_name_defeats_the_fast_path() {
+        for name in SANITISED_NAMES {
+            let request = request_with_headers(&[("Host", "a.example"), (name, "x")]);
+            assert!(has_sanitised_header(&request), "{name}");
+        }
+        // The check is on the name, not the spelling.
+        let request = request_with_headers(&[("TE", "trailers")]);
+        assert!(has_sanitised_header(&request));
+        let request = request_with_headers(&[("Keep-Alive", "timeout=5")]);
+        assert!(has_sanitised_header(&request));
+
+        let request = request_with_headers(&[
+            ("Host", "a.example"),
+            ("User-Agent", "t"),
+            ("Accept", "*/*"),
+            ("X-Te", "1"),
+            ("Content-Length", "0"),
+        ]);
+        assert!(!has_sanitised_header(&request));
+        assert!(!has_sanitised_header(&request_with_headers(&[])));
+    }
+
+    #[test]
+    fn fast_path_matches_the_slow_path_for_every_policy() {
+        let long_nominations = (0..11)
+            .map(|i| format!("X-Hop-{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut header_sets: Vec<Vec<(&str, &str)>> = vec![
+            vec![],
+            vec![("Host", "a.example"), ("User-Agent", "t"), ("Accept", "*/*")],
+            vec![
+                ("Host", "a.example"),
+                ("X-Dup", "1"),
+                ("x-dup", "2"),
+                ("X-Dup", "3"),
+            ],
+            vec![("Host", "a.example"), ("Connection", "close"), ("X-Foo", "1")],
+            vec![("Connection", "close, X-Foo"), ("X-Foo", "1"), ("X-Bar", "2")],
+            vec![("Connection", "Keep-Alive"), ("Keep-Alive", "timeout=5")],
+            vec![("Connection", "Upgrade"), ("Upgrade", "websocket")],
+            vec![("Connection", "Upgrade"), ("Upgrade", "h2c"), ("HTTP2-Settings", "AA")],
+            vec![("Upgrade", "WebSocket")],
+            vec![("Connection", "X-Forwarded-For"), ("X-Forwarded-For", "1.1.1.1")],
+            vec![("Connection", "host")],
+            vec![("Connection", ":authority")],
+            vec![("Connection", "\"X-Foo\""), ("X-Foo", "1")],
+            vec![("Connection", "X-Foo,,  ,X-Bar"), ("X-Foo", "1")],
+            vec![("TE", "trailers"), ("Trailer", "X-T"), ("X-T", "1")],
+            vec![("Transfer-Encoding", "chunked"), ("Content-Length", "5")],
+            vec![
+                ("Proxy-Authenticate", "Basic"),
+                ("Proxy-Authorization", "x"),
+                ("Proxy-Connection", "keep-alive"),
+            ],
+            vec![("HTTP2-Settings", "AA"), ("Host", "a.example")],
+            vec![("Keep-Alive", "timeout=5")],
+        ];
+        header_sets.push(vec![("Connection", long_nominations.as_str())]);
+        for name in SANITISED_NAMES {
+            header_sets.push(vec![("Host", "a.example"), (name, "x")]);
+        }
+
+        for policy in all_policies() {
+            for http11 in [false, true] {
+                for headers in &header_sets {
+                    let request = request_with_headers(headers);
+                    let mut fast = request.clone();
+                    let mut slow = request.clone();
+                    let fast_result = sanitize_h1_upstream_request(&mut fast, policy, http11);
+                    let slow_result =
+                        sanitize_h1_upstream_request_slow(&mut slow, policy, http11);
+                    let context = format!("{policy:?} http11={http11} {headers:?}");
+                    assert_eq!(
+                        fast_result.as_ref().map_err(|e| e.etype().clone()),
+                        slow_result.as_ref().map_err(|e| e.etype().clone()),
+                        "{context}"
+                    );
+                    assert_eq!(wire(&fast), wire(&slow), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn request_without_sanitised_names_is_untouched() {
+        let request = request_with_headers(&[
+            ("Host", "a.example"),
+            ("User-Agent", "t"),
+            ("X-Dup", "1"),
+            ("Accept", "*/*"),
+            ("x-dup", "2"),
+        ]);
+        let before = wire(&request);
+        assert!(!has_sanitised_header(&request));
+        for policy in all_policies() {
+            for http11 in [false, true] {
+                let mut sanitised = request.clone();
+                sanitize_h1_upstream_request(&mut sanitised, policy, http11).unwrap();
+                assert_eq!(wire(&sanitised), before, "{policy:?} http11={http11}");
+            }
+        }
+    }
+
     #[test]
     fn h1_host_is_copied_from_authority() {
         let request_with_uri = |uri: &str, host: Option<&str>| {
