@@ -27,7 +27,7 @@ After spawning the *services*, the server continues to listen to a termination e
 
 > NOTE: there are also "background" services, which just do *stuff*, and aren't necessarily listening to a socket. For now we're just talking about listener services.
 
-Each service has its own threadpool/tokio runtime, with a number of threads based on the configured value. Worker threads are not shared cross-service. Service runtime threadpools may be work-stealing (tokio-default), or non-work-stealing (N isolated single threaded runtimes).
+By default, each service has its own threadpool/tokio runtime, with a number of threads based on the configured value, and worker threads are not shared cross-service. Services in a [runtime group](runtime_groups.md) share one runtime instead. Service runtime threadpools may be work-stealing (tokio-default), or non-work-stealing (N isolated single threaded runtimes).
 
 ```
 ┌─────────────────────────┐
@@ -105,7 +105,7 @@ as long as there are new events to be handled.
 
 Interestingly, the `pingora` `Server` itself has no particular notion of a Proxy.
 
-Instead, it only thinks in terms of `Service`s, which are expected to contain a particular implementor of the `ServiceApp` trait.
+Instead, it only thinks in terms of `Service`s, which are expected to contain a particular implementor of the `ServerApp` trait.
 
 For example, this is how an `HttpProxy` struct, from the `pingora-proxy` crate, "becomes" a `Service` spawned by the `Server`:
 
@@ -127,7 +127,7 @@ For example, this is how an `HttpProxy` struct, from the `pingora-proxy` crate, 
                                        │
                                    contained    ┌─────────────────────┐
                                      within     │                     │
-                                       └───────>│ Service<ServiceApp> │
+                                       └───────>│ Service<ServerApp> │
                                                 │                     │
                                                 └─────────────────────┘
 ```

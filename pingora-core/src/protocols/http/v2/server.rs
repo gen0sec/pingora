@@ -15,7 +15,7 @@
 //! HTTP/2 server session
 
 use bytes::Bytes;
-use futures::Future;
+use futures::{Future, FutureExt};
 use h2::server;
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
@@ -41,7 +41,7 @@ use crate::protocols::http::v1::client::{
     http_req_header_to_wire, request_target_has_forbidden_byte,
 };
 use crate::protocols::http::v1::common::validate_content_length_without_transfer_encoding;
-use crate::protocols::http::HttpTask;
+use crate::protocols::http::{DownstreamGone, HttpTask};
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::server::ShutdownWatch;
 use crate::{Error, ErrorType, OrErr, Result};
@@ -502,7 +502,7 @@ impl HttpSession {
     ///
     /// This convenience wrapper uses a fresh malformed-stream counter on every
     /// call. It preserves the public API, but does not enforce the
-    /// [`MAX_MALFORMED_STREAMS_PER_CONN`] budget across repeated calls by an
+    /// `MAX_MALFORMED_STREAMS_PER_CONN` budget across repeated calls by an
     /// external accept loop. Pingora's built-in downstream accept loop uses the
     /// internal budgeted helper to share one counter for the connection lifetime.
     pub async fn from_h2_conn(
@@ -763,6 +763,24 @@ impl HttpSession {
 
     // the write_* don't have timeouts because the actual writing happens on the connection
     // not here.
+
+    /// Write a `100 Continue` interim response to the client.
+    ///
+    /// Unlike [Self::write_response_header], this sends the informational header instead of
+    /// ignoring it. It is a no-op once the final response header has been written.
+    pub fn write_continue_response(&mut self) -> Result<()> {
+        if self.ended || self.response_written.is_some() {
+            return Ok(());
+        }
+        let resp = Response::builder()
+            .status(StatusCode::CONTINUE)
+            .body(())
+            .or_err(ErrorType::InternalError, "while building h2 100 continue")?;
+        self.send_response.send_informational(resp).or_err(
+            ErrorType::WriteError,
+            "while writing h2 100 continue to downstream",
+        )
+    }
 
     /// Write the response header to the client.
     /// # the `end` flag
@@ -1025,6 +1043,12 @@ impl HttpSession {
         self.response_written.as_deref()
     }
 
+    /// Whether the whole response is written: END_STREAM was sent with the final header, the
+    /// last body chunk, the trailers or [`Self::finish`].
+    pub fn is_response_complete(&self) -> bool {
+        self.ended
+    }
+
     /// Give up the stream abruptly.
     ///
     /// This will send an `INTERNAL_ERROR` stream error to the client.
@@ -1133,6 +1157,24 @@ impl HttpSession {
     /// its internal tasks as the client waiting for the tasks goes away
     pub fn idle(&mut self) -> Idle<'_> {
         Idle(self)
+    }
+
+    /// Checks one time if the client is gone. This polls [`Self::wait_downstream_gone`] one time,
+    /// so the two apply the same rules.
+    pub fn downstream_gone(&mut self) -> Option<DownstreamGone> {
+        tokio::task::unconstrained(self.wait_downstream_gone()).now_or_never()
+    }
+
+    /// Waits until the client is gone, through [`Self::idle`]. It does not read body data, and it
+    /// never returns for a client that stays.
+    ///
+    /// It returns [`DownstreamGone::StreamReset`] when the client resets the stream. It returns
+    /// [`DownstreamGone::Reset`] when the stream or the connection fails.
+    pub async fn wait_downstream_gone(&mut self) -> DownstreamGone {
+        match self.idle().await {
+            Ok(_) => DownstreamGone::StreamReset,
+            Err(_) => DownstreamGone::Reset,
+        }
     }
 
     /// Similar to `read_body_bytes()` but will be pending after Ok(None) is returned,
@@ -2143,9 +2185,8 @@ mod test {
                 .unwrap();
 
             let (response, mut req_body) = h2.send_request(request, false).unwrap();
-            // Send a body matching the first Content-Length value so the h2
-            // codec accepts the stream and Pingora's duplicate-CL validation is
-            // what rejects the request.
+            // Match the first value so older h2 versions reach Pingora's
+            // duplicate-CL validation. Newer codecs reject the headers first.
             req_body.reserve_capacity(5);
             req_body.send_data("abcde".into(), true).unwrap();
 
@@ -2159,13 +2200,14 @@ mod test {
         let mut connection = handshake(Box::new(server), None).await.unwrap();
         let digest = Arc::new(Digest::default());
 
-        // The malformed stream is reset during acceptance, so it is reported as
-        // rejected rather than surfaced to the application as a session.
+        // Pingora reports its own rejection, while h2 versions that reject the
+        // headers internally return None after the client closes. Neither path
+        // may surface the malformed request as an application session.
         let accepted = HttpSession::from_h2_conn(&mut connection, digest.clone())
             .await
             .unwrap();
         assert!(
-            matches!(accepted, Some(H2Accept::Rejected)),
+            !matches!(accepted, Some(H2Accept::Session(_))),
             "malformed request must not surface as a session"
         );
 
@@ -2182,7 +2224,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_req_malformed_stream_budget_exhausted() {
+    async fn test_req_duplicate_host_exhausts_malformed_stream_budget() {
         let (client, server) = duplex(65536);
 
         let client_task = tokio::spawn(async move {
@@ -2192,21 +2234,18 @@ mod test {
             });
             let mut h2 = h2.ready().await.unwrap();
 
+            // Duplicate Host fields reach Pingora's authority validation even
+            // when the h2 codec rejects conflicting Content-Length itself.
             let request = Request::builder()
                 .method(Method::GET)
                 .uri("https://www.example.com/")
-                .header("content-length", "5")
-                .header("content-length", "6")
+                .header(header::HOST, "www.example.com")
+                .header(header::HOST, "www.example.com")
                 .body(())
                 .unwrap();
 
-            let (response, mut req_body) = h2.send_request(request, false).unwrap();
-            req_body.reserve_capacity(5);
-            req_body.send_data("abcde".into(), true).unwrap();
-            let err = response.await.unwrap_err();
-            if let Some(reason) = err.reason() {
-                assert_eq!(reason, h2::Reason::PROTOCOL_ERROR);
-            }
+            let (response, _) = h2.send_request(request, true).unwrap();
+            let _ = response.await;
         });
 
         let mut connection = handshake(Box::new(server), None).await.unwrap();
@@ -2395,6 +2434,87 @@ mod test {
         for handle in handles {
             // ensure no panics
             assert!(handle.await.is_ok());
+        }
+    }
+
+    /// `downstream_gone` finds nothing on a live stream, and finds a client reset or a dropped
+    /// connection. So does `wait_downstream_gone` when the client leaves after the wait starts.
+    #[tokio::test]
+    async fn test_downstream_gone() {
+        for (drop_connection, wait) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (client, server) = duplex(65536);
+            let (gone_tx, gone_rx) = oneshot::channel::<()>();
+            let client_task = tokio::spawn(async move {
+                let (h2, connection) = h2::client::handshake(client).await.unwrap();
+                let connection = tokio::spawn(async move {
+                    let _ = connection.await;
+                });
+                let mut h2 = h2.ready().await.unwrap();
+                let request = Request::builder()
+                    .uri("https://www.example.com/")
+                    .body(())
+                    .unwrap();
+                let (_response, mut req_body) = h2.send_request(request, true).unwrap();
+                gone_rx.await.unwrap();
+                if drop_connection {
+                    connection.abort();
+                } else {
+                    req_body.send_reset(h2::Reason::CANCEL);
+                }
+                std::future::pending::<()>().await;
+            });
+
+            let mut connection = handshake(Box::new(server), None).await.unwrap();
+            let digest = Arc::new(Digest::default());
+            let Some(H2Accept::Session(http)) =
+                HttpSession::from_h2_conn(&mut connection, digest.clone())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a session");
+            };
+            let session_task = tokio::spawn(async move {
+                let mut session = crate::protocols::http::ServerSession::new_http2(http);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(session.downstream_gone(), None, "live stream reported gone");
+                if wait {
+                    // `join!` polls the wait before the client leaves.
+                    let (gone, ()) = tokio::join!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            session.wait_downstream_gone()
+                        ),
+                        async { gone_tx.send(()).unwrap() }
+                    );
+                    return gone.expect("the wait did not end");
+                }
+                gone_tx.send(()).unwrap();
+                loop {
+                    if let Some(gone) = session.downstream_gone() {
+                        break gone;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            });
+            let drive = async {
+                while let Ok(Some(_)) =
+                    HttpSession::from_h2_conn(&mut connection, digest.clone()).await
+                {
+                }
+                std::future::pending::<()>().await;
+            };
+            let gone = tokio::select! {
+                r = session_task => r.unwrap(),
+                _ = drive => unreachable!(),
+            };
+            let expected = if drop_connection {
+                DownstreamGone::Reset
+            } else {
+                DownstreamGone::StreamReset
+            };
+            assert_eq!(gone, expected);
+            client_task.abort();
         }
     }
 }

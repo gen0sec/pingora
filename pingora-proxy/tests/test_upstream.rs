@@ -22,7 +22,10 @@ use futures::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use http_body_util::BodyExt;
 use pingora_http::ResponseHeader;
-use pingora_test_utils::http_origin::HttpOrigin;
+use pingora_test_utils::{
+    http_origin::HttpOrigin,
+    raw_http_origin::{read_http1_head, RawHttpOrigin},
+};
 use reqwest::{StatusCode, Version};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -37,23 +40,52 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 #[tokio::test]
 async fn test_ip_binding() {
-    init();
-    let res = reqwest::get("http://127.0.0.1:6147/client_ip")
+    init_proxy().await;
+    let origin = RawHttpOrigin::bind(|mut stream, peer| async move {
+        read_http1_head(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-client-ip: {}\r\n\r\n",
+            peer.ip()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    })
+    .await
+    .unwrap();
+
+    let res = reqwest::Client::new()
+        .get("http://127.0.0.1:6147/client_ip")
+        .header("x-port", origin.addr().port().to_string())
+        .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let headers = res.headers();
     assert_eq!(headers["x-client-ip"], "127.0.0.2");
+    origin.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_duplex() {
-    init();
+    init_proxy().await;
+    let origin = RawHttpOrigin::bind(|mut stream, _peer| async move {
+        read_http1_head(&mut stream).await;
+        let body = [b'A'; 64 * 5];
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 320\r\nConnection: keep-alive\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&body).await.unwrap();
+        std::future::pending::<()>().await;
+    })
+    .await
+    .unwrap();
+
     // NOTE: this doesn't really verify that we are in full duplex mode as reqwest
     // won't allow us control when req body is sent
     let client = reqwest::Client::new();
     let res = client
         .post("http://127.0.0.1:6147/duplex/")
+        .header("x-port", origin.addr().port().to_string())
         .body("b".repeat(1024 * 1024)) // 1 MB upload
         .timeout(Duration::from_secs(5))
         .send()
@@ -64,18 +96,34 @@ async fn test_duplex() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.text().await.unwrap();
     assert_eq!(body.len(), 64 * 5);
+    origin.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_connection_die() {
-    init();
-    let res = reqwest::get("http://127.0.0.1:6147/connection_die")
+    init_proxy().await;
+    let origin = RawHttpOrigin::bind(|mut stream, _peer| async move {
+        read_http1_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nAAAAA")
+            .await
+            .unwrap();
+        stream.set_zero_linger().unwrap();
+    })
+    .await
+    .unwrap();
+
+    let res = reqwest::Client::new()
+        .get("http://127.0.0.1:6147/connection_die")
+        .header("x-port", origin.addr().port().to_string())
+        .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.text().await;
     // reqwest doesn't allow us to inspect the partial body
     assert!(body.is_err());
+    origin.shutdown().await;
 }
 
 // This test is ignored because it has a fundamental timing dependency.
@@ -129,10 +177,18 @@ async fn test_upload_connection_die() {
 
 #[tokio::test]
 async fn test_upload() {
-    init();
+    init_proxy().await;
+    let origin = HttpOrigin::bind(|request| async move {
+        assert_eq!(request.body().len(), 15 * 1024 * 1024);
+        http::Response::new(Bytes::from(vec![b'A'; 64 * 5]))
+    })
+    .await
+    .unwrap();
+
     let client = reqwest::Client::new();
     let res = client
         .post("http://127.0.0.1:6147/upload/")
+        .header("x-port", origin.addr().port().to_string())
         .body("b".repeat(15 * 1024 * 1024)) // 15 MB upload
         .timeout(Duration::from_secs(5))
         .send()
@@ -141,14 +197,27 @@ async fn test_upload() {
     assert_eq!(res.status(), StatusCode::OK);
     let body = res.text().await.unwrap();
     assert_eq!(body.len(), 64 * 5);
+    origin.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_close_on_response_before_downstream_finish() {
-    init();
+    init_proxy().await;
+    let origin = RawHttpOrigin::bind(|mut stream, _peer| async move {
+        read_http1_head(&mut stream).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello world")
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    })
+    .await
+    .unwrap();
+
     let client = reqwest::Client::new();
     let res = client
         .post("http://127.0.0.1:6147/test2")
+        .header("x-port", origin.addr().port().to_string())
         .header("x-close-on-response-before-downstream-finish", "1")
         .body("b".repeat(15 * 1024 * 1024)) // 15 MB upload
         .timeout(Duration::from_secs(5))
@@ -160,11 +229,12 @@ async fn test_close_on_response_before_downstream_finish() {
     assert_eq!(headers["Connection"], "close");
     let body = res.text().await.unwrap();
     assert_eq!(body.len(), 11);
+    origin.shutdown().await;
 }
 
 #[tokio::test]
 async fn test_h1_upstream_not_reused_after_request_body_finish_error() {
-    init();
+    init_proxy().await;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_port = listener.local_addr().unwrap().port();
@@ -483,7 +553,7 @@ fn capture_h1_upstream() -> impl std::future::Future<Output = (u16, oneshot::Rec
 // Ambiguous H2 authority must not reach upstream.
 #[tokio::test]
 async fn test_h2_ambiguous_authority_never_reaches_h1_upstream() {
-    init();
+    init_proxy().await;
 
     // With only `:authority` to go on, the downgrade synthesizes a matching `Host`.
     let (port, received) = capture_h1_upstream().await;
@@ -545,7 +615,7 @@ async fn test_h2_ambiguous_authority_never_reaches_h1_upstream() {
 
 #[tokio::test]
 async fn test_h2_downstream_host_override_selects_upstream_authority() {
-    init();
+    init_proxy().await;
 
     let (port, received) = capture_h1_upstream().await;
     assert_eq!(
@@ -585,7 +655,7 @@ async fn test_h2_downstream_host_override_selects_upstream_authority() {
 
 #[tokio::test]
 async fn test_post_filter_userinfo_authority_never_reaches_upstream() {
-    init();
+    init_proxy().await;
 
     let (port, mut received) = capture_h1_upstream().await;
     let status = send_h2c_host_override_request(port, false, "user@evil.example").await;
@@ -642,7 +712,7 @@ async fn send_h1_raw_bytes(request: &[u8]) -> String {
 #[cfg(feature = "patched_http1")]
 #[tokio::test]
 async fn test_hostless_non_utf8_h1_target_is_rejected_before_h2_serialization() {
-    init();
+    init_proxy().await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -665,7 +735,7 @@ async fn test_hostless_non_utf8_h1_target_is_rejected_before_h2_serialization() 
 
 #[tokio::test]
 async fn test_h1_absolute_form_to_h2_upstream_sends_path_and_query() {
-    init();
+    init_proxy().await;
 
     // An H1 upstream receives the absolute-form target verbatim from raw_path(), but
     // `:path` carries only the path and query (RFC 9113 section 8.3.1), so the two
@@ -701,7 +771,7 @@ async fn test_h1_absolute_form_to_h2_upstream_sends_path_and_query() {
 
 #[tokio::test]
 async fn test_h1_absolute_form_host_override_rewrites_target_authority() {
-    init();
+    init_proxy().await;
 
     let request = concat!(
         "GET http://client.example/test HTTP/1.1\r\n",
@@ -768,7 +838,7 @@ async fn test_h1_absolute_form_host_is_restored_after_filter_deletion() {
 
 #[tokio::test]
 async fn test_origin_form_host_deletion_is_handled_before_upstream() {
-    init();
+    init_proxy().await;
 
     let request = concat!(
         "GET /test HTTP/1.1\r\n",
@@ -810,7 +880,7 @@ async fn test_origin_form_host_deletion_is_handled_before_upstream() {
 
 #[tokio::test]
 async fn test_hostless_h1_absolute_form_uses_target_authority() {
-    init();
+    init_proxy().await;
 
     let request = concat!(
         "GET http://client.example/test HTTP/1.0\r\n",
@@ -870,7 +940,7 @@ async fn test_hostless_http10_request_remains_hostless_upstream() {
 // Ambiguous H1 authority must not reach upstream.
 #[tokio::test]
 async fn test_h1_ambiguous_authority_never_reaches_upstream() {
-    init();
+    init_proxy().await;
 
     // A single valid Host is proxied, and "@" outside an authority is ordinary data.
     for (case, request) in [
@@ -1103,7 +1173,7 @@ async fn test_h1_upstream_rejects_excessive_connection_nominations() {
 
 #[tokio::test]
 async fn test_h1_upstream_preserves_chunked_framing_after_sanitizing_headers() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1135,7 +1205,7 @@ async fn test_h1_upstream_preserves_chunked_framing_after_sanitizing_headers() {
 
 #[tokio::test]
 async fn test_h1_upstream_synthesizes_chunked_when_content_length_is_nominated() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1166,7 +1236,7 @@ async fn test_h1_upstream_synthesizes_chunked_when_content_length_is_nominated()
 
 #[tokio::test]
 async fn test_h1_upstream_forwards_only_normalized_websocket_upgrade_metadata() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -1198,7 +1268,7 @@ async fn test_h1_upstream_forwards_only_normalized_websocket_upgrade_metadata() 
 
 #[tokio::test]
 async fn test_h1_upstream_normalizes_websocket_upgrade_without_connection_token() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -1226,7 +1296,7 @@ async fn test_h1_upstream_normalizes_websocket_upgrade_without_connection_token(
 
 #[tokio::test]
 async fn test_h1_upstream_normalizes_mixed_case_websocket_upgrade() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -1254,7 +1324,7 @@ async fn test_h1_upstream_normalizes_mixed_case_websocket_upgrade() {
 
 #[tokio::test]
 async fn test_h1_upstream_does_not_upgrade_http10_websocket_request() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1280,7 +1350,7 @@ async fn test_h1_upstream_does_not_upgrade_http10_websocket_request() {
 
 #[tokio::test]
 async fn test_h1_upstream_denies_h2c_upgrade_metadata_by_default() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1309,7 +1379,7 @@ async fn test_h1_upstream_denies_h2c_upgrade_metadata_by_default() {
 
 #[tokio::test]
 async fn test_h1_upstream_denied_upgrade_does_not_tunnel_unsolicited_101_body() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: h2c\r\n\r\ntunneled",
@@ -1357,7 +1427,7 @@ async fn test_h1_upstream_denied_upgrade_does_not_tunnel_unsolicited_101_body() 
 
 #[tokio::test]
 async fn test_h1_upstream_accepts_101_when_neither_side_requested_upgrade() {
-    init();
+    init_proxy().await;
     let (port, _received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 101 Switching Protocols\r\n\r\n").await;
 
@@ -1376,7 +1446,7 @@ async fn test_h1_upstream_accepts_101_when_neither_side_requested_upgrade() {
 
 #[tokio::test]
 async fn test_h1_upstream_rejects_101_when_filter_adds_upgrade_without_downstream_upgrade() {
-    init();
+    init_proxy().await;
     let (port, _received) = capture_upstream_request(
         b"\r\n\r\n",
         b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -1399,7 +1469,7 @@ async fn test_h1_upstream_rejects_101_when_filter_adds_upgrade_without_downstrea
 
 #[tokio::test]
 async fn test_h1_upstream_normalizes_transfer_coding_to_chunked_when_sanitizing() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1430,7 +1500,7 @@ async fn test_h1_upstream_normalizes_transfer_coding_to_chunked_when_sanitizing(
 
 #[tokio::test]
 async fn test_h1_upstream_synthesizes_chunked_after_filter_removes_framing() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1460,7 +1530,7 @@ async fn test_h1_upstream_synthesizes_chunked_after_filter_removes_framing() {
 
 #[tokio::test]
 async fn test_h1_upstream_does_not_synthesize_framing_for_empty_body() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1487,7 +1557,7 @@ async fn test_h1_upstream_does_not_synthesize_framing_for_empty_body() {
 
 #[tokio::test]
 async fn test_h1_upstream_does_not_synthesize_framing_without_downstream_body_headers() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1512,7 +1582,7 @@ async fn test_h1_upstream_does_not_synthesize_framing_without_downstream_body_he
 
 #[tokio::test]
 async fn test_h1_upstream_finishes_chunked_body_when_filter_discards_body() {
-    init();
+    init_proxy().await;
     let (port, received) = capture_upstream_request(
         b"0\r\n\r\n",
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -1621,7 +1691,7 @@ async fn test_h1_upstream_always_sends_http11_request_version() {
 
 #[tokio::test]
 async fn test_h1_upstream_legacy_preset_preserves_upgrade_and_nominated_fields() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1653,7 +1723,7 @@ async fn test_h1_upstream_legacy_preset_preserves_upgrade_and_nominated_fields()
 
 #[tokio::test]
 async fn test_h1_upstream_preserve_upgrade_retains_complete_handshake_metadata() {
-    init();
+    init_proxy().await;
     let (port, received) =
         capture_upstream_request(b"\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -1685,7 +1755,7 @@ async fn test_h1_upstream_preserve_upgrade_retains_complete_handshake_metadata()
 
 #[tokio::test]
 async fn test_h2_upstream_strips_connection_nominated_fields() {
-    init();
+    init_proxy().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = oneshot::channel();
@@ -1721,7 +1791,7 @@ async fn test_h2_upstream_strips_connection_nominated_fields() {
 
 #[tokio::test]
 async fn test_h2_upstream_rejects_sensitive_fields_nominated_by_connection() {
-    init();
+    init_proxy().await;
     for nominated in ["Host", "X-Forwarded-For", ":authority"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1928,7 +1998,7 @@ async fn test_download_timeout_min_rate() {
 // before sending END_STREAM, a subsequent downstream h1 request may be blocked
 #[tokio::test]
 async fn test_h2_upstream_no_end_stream_read_timeout() {
-    init();
+    init_proxy().await;
 
     // Spawn a custom H2 origin:
     //   Request 1: sends Content-Length body WITHOUT END_STREAM, then goes quiet
@@ -2043,6 +2113,270 @@ async fn test_h2_upstream_no_end_stream_read_timeout() {
     }
 }
 
+const EARLY_413_BODY: &[u8] = &[b'r'; 64];
+const EARLY_UPLOAD_LEN: usize = 4 << 20;
+/// Sent before the response is read: more than the HTTP/2 window, so the upload is still blocked
+/// on flow control when the origin stops it.
+const EARLY_UPLOAD_FIRST_PART: usize = 256 * 1024;
+
+/// An HTTP/2 origin that answers an upload early: it reads the start of the body without
+/// granting more flow-control capacity, sends a complete `413`, then drops the stream, so the
+/// `h2` server stops the upload with `RST_STREAM(NO_ERROR)` once the response is flushed
+/// (RFC 9113 section 8.1). An explicit reset would discard the queued response instead. A request
+/// for `/followup` gets `200 ok`.
+async fn early_response_h2_origin() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((io, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(mut connection) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    tokio::spawn(async move {
+                        let response = |status, len: usize| {
+                            http::Response::builder()
+                                .status(status)
+                                .header("content-length", len.to_string())
+                                .body(())
+                                .unwrap()
+                        };
+                        if request.uri().path() == "/followup" {
+                            let mut body = respond.send_response(response(200, 2), false).unwrap();
+                            body.send_data(Bytes::from_static(b"ok"), true).unwrap();
+                            return;
+                        }
+                        let mut upload = request.into_body();
+                        let _ = upload.data().await;
+                        let mut body = respond
+                            .send_response(response(413, EARLY_413_BODY.len()), false)
+                            .unwrap();
+                        body.send_data(Bytes::from_static(EARLY_413_BODY), true)
+                            .unwrap();
+                        drop((upload, body, respond));
+                    });
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Reads one HTTP/1 response with a `content-length` body; returns its head and body.
+async fn read_h1_response(reader: &mut (impl AsyncReadExt + Unpin)) -> (String, Vec<u8>) {
+    let mut response = Vec::new();
+    let mut buf = [0; 4096];
+    let header_end = loop {
+        if let Some(i) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "connection closed before the response head");
+        response.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8(response[..header_end].to_vec()).unwrap();
+    let len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .expect("response without content-length");
+    let mut body = response[header_end..].to_vec();
+    while body.len() < len {
+        let n = reader.read(&mut buf).await.unwrap();
+        assert!(n > 0, "connection closed before the response body ended");
+        body.extend_from_slice(&buf[..n]);
+    }
+    (head, body)
+}
+
+/// Starts an HTTP/1 upload of [`EARLY_UPLOAD_LEN`] bytes through the proxy to
+/// [`early_response_h2_origin`], sending only [`EARLY_UPLOAD_FIRST_PART`], and reads the early
+/// `413`. Returns the connection halves and the task that sends the rest once told to.
+async fn early_413_with_upload_pending(
+    extra_headers: &str,
+) -> (
+    u16,
+    tokio::net::tcp::OwnedReadHalf,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<tokio::net::tcp::OwnedWriteHalf>,
+) {
+    init_proxy().await;
+    let port = early_response_h2_origin().await;
+    let (mut reader, mut writer) = TcpStream::connect("127.0.0.1:6147")
+        .await
+        .unwrap()
+        .into_split();
+    let (send_rest_tx, send_rest_rx) = oneshot::channel::<()>();
+    let head = format!(
+        "POST /early-413 HTTP/1.1\r\nHost: localhost\r\nx-port: {port}\r\nx-h2: true\r\n\
+         {extra_headers}Content-Length: {EARLY_UPLOAD_LEN}\r\n\r\n"
+    );
+    let upload = tokio::spawn(async move {
+        writer.write_all(head.as_bytes()).await.unwrap();
+        writer
+            .write_all(&[b'u'; EARLY_UPLOAD_FIRST_PART])
+            .await
+            .unwrap();
+        if send_rest_rx.await.is_ok() {
+            writer
+                .write_all(&vec![b'u'; EARLY_UPLOAD_LEN - EARLY_UPLOAD_FIRST_PART])
+                .await
+                .unwrap();
+        } else {
+            // Stall: keep the connection open without sending the rest.
+            std::future::pending::<()>().await;
+        }
+        writer
+    });
+
+    let (head, body) = timeout(Duration::from_secs(5), read_h1_response(&mut reader))
+        .await
+        .expect("the early response did not arrive while the upload was pending");
+    assert!(head.starts_with("HTTP/1.1 413 "), "{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("connection: close"),
+        "the connection must stay open to drain the upload: {head}"
+    );
+    assert_eq!(body, EARLY_413_BODY);
+    (port, reader, send_rest_tx, upload)
+}
+
+/// An HTTP/2 origin answers an HTTP/1 upload early and resets the request stream with
+/// `RST_STREAM(NO_ERROR)` while the client is still uploading. The client gets the whole
+/// response, the proxy drains the rest of the upload, and the connection is reused.
+#[tokio::test]
+async fn test_h2_upstream_early_response_and_reset_drains_upload_and_reuses_downstream() {
+    let (port, mut reader, send_rest, upload) = early_413_with_upload_pending("").await;
+    send_rest.send(()).unwrap();
+    let mut writer = timeout(Duration::from_secs(10), upload)
+        .await
+        .expect("the proxy did not drain the rest of the upload")
+        .unwrap();
+
+    writer
+        .write_all(
+            format!(
+                "GET /followup HTTP/1.1\r\nHost: localhost\r\nx-port: {port}\r\nx-h2: true\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, body) = timeout(Duration::from_secs(5), read_h1_response(&mut reader))
+        .await
+        .expect("the reused connection did not answer the next request");
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert_eq!(body, b"ok");
+}
+
+/// As above, but the client stalls after the early response. The proxy drains until
+/// `total_drain_timeout` and then closes the connection, rather than closing it right away.
+#[tokio::test]
+async fn test_h2_upstream_early_response_and_reset_stalled_upload_hits_drain_timeout() {
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+    let (_port, mut reader, _send_rest, upload) = early_413_with_upload_pending(&format!(
+        "x-total-drain-timeout-ms: {}\r\n",
+        DRAIN_TIMEOUT.as_millis()
+    ))
+    .await;
+    let start = Instant::now();
+    let mut buf = [0; 1024];
+    let read = timeout(Duration::from_secs(5), reader.read(&mut buf))
+        .await
+        .expect("the proxy kept draining a stalled upload past its drain timeout");
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "expected the connection to close, got {read:?}"
+    );
+    // The response was read before `start`, so allow for the time it took.
+    assert!(
+        elapsed >= DRAIN_TIMEOUT / 2,
+        "the connection closed after {elapsed:?}, before the drain timeout"
+    );
+    upload.abort();
+}
+
+/// Reads a whole HTTP/2 response body, releasing flow-control capacity as it goes.
+async fn read_h2_body(mut body: h2::RecvStream) -> Vec<u8> {
+    let mut read = Vec::new();
+    while let Some(chunk) = timeout(Duration::from_secs(5), body.data())
+        .await
+        .expect("timed out reading the response body")
+    {
+        let chunk = chunk.expect("the response body failed");
+        let _ = body.flow_control().release_capacity(chunk.len());
+        read.extend_from_slice(&chunk);
+    }
+    read
+}
+
+/// As [`test_h2_upstream_early_response_and_reset_drains_upload_and_reuses_downstream`] for an
+/// h2c client. Instead of draining the rest of the upload, the proxy stops it with
+/// `RST_STREAM(NO_ERROR)` after the complete `413`, and the connection serves another request.
+#[tokio::test]
+async fn test_h2c_client_h2_upstream_early_response_resets_upload_and_keeps_connection() {
+    init_proxy().await;
+    let port = early_response_h2_origin().await;
+    let tcp = TcpStream::connect("127.0.0.1:6146").await.unwrap();
+    let (h2, connection) = h2::client::handshake(tcp).await.unwrap();
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let mut h2 = h2.ready().await.unwrap();
+
+    let request = http::Request::builder()
+        .method("POST")
+        .uri("http://127.0.0.1/early-413")
+        .header("x-port", port.to_string())
+        .header("x-h2", "true")
+        .header("content-length", EARLY_UPLOAD_LEN.to_string())
+        .body(())
+        .unwrap();
+    let (response, mut upload) = h2.send_request(request, false).unwrap();
+    upload
+        .send_data(Bytes::from(vec![b'u'; EARLY_UPLOAD_FIRST_PART]), false)
+        .unwrap();
+    let response = timeout(Duration::from_secs(5), response)
+        .await
+        .expect("the early response did not arrive while the upload was pending")
+        .expect("the h2 stream failed instead of returning a response");
+    assert_eq!(response.status(), 413);
+    assert_eq!(read_h2_body(response.into_body()).await, EARLY_413_BODY);
+
+    let reset = timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| upload.poll_reset(cx)),
+    )
+    .await
+    .expect("the proxy never stopped the pending upload")
+    .unwrap();
+    assert_eq!(reset, h2::Reason::NO_ERROR);
+
+    let followup = http::Request::builder()
+        .method("GET")
+        .uri("http://127.0.0.1/followup")
+        .header("x-port", port.to_string())
+        .header("x-h2", "true")
+        .body(())
+        .unwrap();
+    let mut h2 = timeout(Duration::from_secs(5), h2.ready())
+        .await
+        .expect("the connection did not accept another stream")
+        .expect("the connection failed after the early response");
+    let (response, _) = h2.send_request(followup, true).unwrap();
+    let response = timeout(Duration::from_secs(5), response)
+        .await
+        .expect("the follow-up request got no response")
+        .expect("the follow-up stream failed");
+    assert_eq!(response.status(), 200);
+    assert_eq!(read_h2_body(response.into_body()).await, b"ok");
+}
+
 /// Mock origin that sends 100 Continue then a final response for any request.
 /// Returns the port the server is listening on.
 async fn mock_100_continue_server() -> u16 {
@@ -2079,7 +2413,7 @@ async fn mock_100_continue_server() -> u16 {
 
 #[tokio::test]
 async fn test_head_with_100_continue() {
-    init();
+    init_proxy().await;
 
     let port = mock_100_continue_server().await;
 
@@ -2109,6 +2443,184 @@ async fn test_head_with_100_continue() {
     assert_eq!(resp.status.as_u16(), 200);
     // HEAD responses have no body even with Content-Length
     assert!(body.is_empty(), "HEAD response should have no body");
+}
+
+/// An origin that resets an h2 stream with `HTTP_1_1_REQUIRED` keeps the connection open. The
+/// retry and later requests must go to it over HTTP/1.1 instead of reusing that h2 connection.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = || {
+        client
+            .get("http://127.0.0.1:6149/single")
+            .header("x-port", "6155")
+            .header("sni", "openrusty.org")
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(res.text().await.unwrap(), "ok");
+    assert_eq!(h2_downgrade_events("single", "reset"), 1);
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("single", "reset"), 1);
+}
+
+/// Sends `count` concurrent requests for `/<segment>/h2ok`, which the origin holds briefly, so
+/// that each opens its own h2 connection (one stream per connection by default) and all of them
+/// get pooled.
+#[cfg(feature = "any_tls")]
+async fn pool_h2_connections(client: &reqwest::Client, segment: &str, sni: &str, count: usize) {
+    let responses = futures::future::join_all((0..count).map(|_| {
+        client
+            .get(format!("http://127.0.0.1:6149/{segment}/h2ok"))
+            .header("x-port", "6155")
+            .header("sni", sni)
+            .header("x-h2", "fallback")
+            .send()
+    }))
+    .await;
+    for res in responses {
+        let res = res.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["x-origin-proto"], "h2");
+    }
+}
+
+/// With several h2 connections to the origin pooled, a downgraded request still pays a single
+/// reset: its retry goes straight to HTTP/1.1 instead of trying each pooled h2 connection, and
+/// the other pooled connections keep serving requests that work over h2.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1_with_pooled_h2() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    // A separate SNI gives this test its own pool and h1 preference.
+    let sni = "pool.openrusty.org";
+    let get = |path: &str| {
+        client
+            .get(format!("http://127.0.0.1:6149{path}"))
+            .header("x-port", "6155")
+            .header("sni", sni)
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    pool_h2_connections(&client, "pool", sni, 3).await;
+
+    let res = get("/pool").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("pool", "reset"), 1);
+
+    // The connections that were not reset are still pooled and still used for h2.
+    let res = get("/pool/h2ok").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h2");
+}
+
+/// When the retries of one request alternate between peers, each peer that downgraded the
+/// request is retried over HTTP/1.1, so the request pays one reset per peer, not one per pooled
+/// h2 connection.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_retries_over_h1_with_alternating_peers() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    // Different SNIs make different peers, each with its own pool and h1 preference.
+    let (a, b) = ("rotate-a.openrusty.org", "rotate-b.openrusty.org");
+    pool_h2_connections(&client, "rotate", a, 3).await;
+    pool_h2_connections(&client, "rotate", b, 3).await;
+
+    let res = client
+        .get("http://127.0.0.1:6149/rotate")
+        .header("x-port", "6155")
+        .header("x-sni-rotate", format!("{a},{b}"))
+        .header("x-h2", "fallback")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("rotate", "reset"), 2);
+}
+
+/// A downgrade on an h2 connection that carries other streams takes the connection out of reuse
+/// but lets those streams finish.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_h2_downgrade_on_multiplexed_connection_keeps_other_streams() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = |path: &str| {
+        client
+            .get(format!("http://127.0.0.1:6149{path}"))
+            .header("x-port", "6155")
+            .header("sni", "multi.openrusty.org")
+            .header("x-h2", "fallback")
+            .header("x-h2-max-streams", "2")
+            .send()
+    };
+
+    // The origin holds this response, so its stream is still open when the next request
+    // arrives and the connection has room for a second stream.
+    let in_flight = tokio::spawn(get("/multi/h2ok"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let res = get("/multi").await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("multi", "reset"), 1);
+    // The reset came on the connection the first request was using.
+    assert_eq!(h2_downgrade_events("multi", "shared"), 1);
+
+    let res = in_flight.await.unwrap().unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h2");
+    assert_eq!(res.text().await.unwrap(), "ok");
+}
+
+/// An origin that sends invalid h2 frames is retried over HTTP/1.1, like one that asks for it.
+#[cfg(feature = "any_tls")]
+#[tokio::test]
+async fn test_invalid_h2_retries_over_h1() {
+    use utils::server_utils::h2_downgrade_events;
+
+    init();
+    let client = reqwest::Client::new();
+    let get = || {
+        client
+            .get("http://127.0.0.1:6149/invalid")
+            .header("x-port", "6156")
+            .header("sni", "invalid.openrusty.org")
+            .header("x-h2", "fallback")
+            .send()
+    };
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("invalid", "invalid"), 1);
+
+    let res = get().await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["x-origin-proto"], "h1");
+    assert_eq!(h2_downgrade_events("invalid", "invalid"), 1);
 }
 
 mod test_cache {
@@ -2864,7 +3376,7 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
         assert_eq!(res.text().await.unwrap(), "hello world");
@@ -2872,12 +3384,12 @@ mod test_cache {
         let res = reqwest::get(url).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert!(headers.get("x-upstream-status").is_none());
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_miss_origin_request, cache_hit_origin_request);
 
         sleep(Duration::from_millis(1100)).await; // ttl is 1
 
@@ -2893,8 +3405,8 @@ mod test_cache {
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(headers["x-upstream-status"], "200");
-        let cache_miss_epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert!(cache_miss_epoch != cache_miss_epoch2);
+        let cache_miss_origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(cache_miss_origin_request, cache_miss_origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -3212,7 +3724,7 @@ mod test_cache {
             rx
         }
 
-        init();
+        init_proxy().await;
 
         let url = "http://127.0.0.1:6148/unique/test_1xx_caching";
 
@@ -4739,9 +5251,14 @@ mod test_cache {
             .unwrap()
             .parse()
             .unwrap();
-        // the entire body should need 2 extra seconds, here the test shows that
-        // only the header is under cache lock and the body should be streamed
-        assert!(lock_time_ms > 900 && lock_time_ms < 1000);
+        // The origin writes its body in three chunks a second apart. The lock waiter gets in
+        // about a second after the first request started, long before the three seconds the
+        // whole body takes: the body is streamed, not held under the lock. Scheduling can push
+        // the wait a little past a second, so the upper bound only has to exclude the body.
+        assert!(
+            lock_time_ms > 900 && lock_time_ms < 2000,
+            "cache lock was held for {lock_time_ms} ms"
+        );
         assert_eq!(res.text().await.unwrap(), "hello world!");
     }
 
@@ -5044,35 +5561,35 @@ mod test_cache {
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_a_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_a_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/png").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_a_miss_epoch, cache_hit_epoch);
+        assert_eq!(cache_a_miss_origin_request, cache_hit_origin_request);
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_b_miss_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_b_miss_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "miss");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         let res = send_vary_req(url, vary_field, "image/jpeg").await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let cache_hit_epoch = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let cache_hit_origin_request = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "hit");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
-        assert_eq!(cache_b_miss_epoch, cache_hit_epoch);
-        assert!(cache_a_miss_epoch != cache_b_miss_epoch);
+        assert_eq!(cache_b_miss_origin_request, cache_hit_origin_request);
+        assert_ne!(cache_a_miss_origin_request, cache_b_miss_origin_request);
     }
 
     #[tokio::test]
@@ -5130,7 +5647,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5146,10 +5663,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Hit when changing a header we don't vary on.
@@ -5165,10 +5679,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5184,8 +5695,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Cache hit on secondary variant.
@@ -5201,10 +5712,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch2,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request2, headers["x-origin-request-id"]);
 
         // Cache hit on primary variant.
         let res = send_vary_req_with_headers(
@@ -5219,10 +5727,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
     }
 
     #[tokio::test]
@@ -5246,7 +5751,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch1 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Identical request should yield a HIT.
@@ -5263,10 +5768,7 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "hit");
-        assert_eq!(
-            epoch1,
-            headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap()
-        );
+        assert_eq!(origin_request1, headers["x-origin-request-id"]);
         assert_eq!(res.text().await.unwrap(), "hello world");
 
         // Get a secondary variant by changing Accept.
@@ -5283,8 +5785,8 @@ mod test_cache {
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
         assert_eq!(headers["x-cache-status"], "miss");
-        let epoch2 = headers["x-epoch"].to_str().unwrap().parse::<f64>().unwrap();
-        assert_ne!(epoch1, epoch2);
+        let origin_request2 = headers["x-origin-request-id"].clone();
+        assert_ne!(origin_request1, origin_request2);
         assert_eq!(res.text().await.unwrap(), "hello world");
     }
 
@@ -5512,7 +6014,7 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch1 = headers["x-epoch"].clone();
+        let origin_request1 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
 
@@ -5520,10 +6022,11 @@ mod test_cache {
         let res = send_max_file_size_req(url, 1, Some((1, 4))).await;
         assert_eq!(res.status(), StatusCode::OK);
         let headers = res.headers();
-        let epoch2 = headers["x-epoch"].clone();
+        let origin_request2 = headers["x-origin-request-id"].clone();
         assert_eq!(headers["x-cache-status"], "no-cache");
         assert_eq!(res.text().await.unwrap(), "hello world");
-        assert!(epoch1 != epoch2);
+        // Back-to-back origin fetches can share an x-epoch, so compare request IDs.
+        assert_ne!(origin_request1, origin_request2);
     }
 
     #[tokio::test]

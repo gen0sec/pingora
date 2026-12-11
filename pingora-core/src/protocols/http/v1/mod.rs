@@ -14,7 +14,13 @@
 
 //! HTTP/1.x implementation
 
+pub use pingora_http::h1::{
+    parser_capabilities, HeaderLimit, ParserCapabilities, ResponseParserConfig,
+};
+
 pub(crate) mod body;
+#[cfg(test)]
+mod body_fuzz;
 pub mod client;
 pub mod common;
 pub(crate) mod header;
@@ -93,8 +99,9 @@ pub(crate) mod test_util {
     // Implement IO-required traits so FlushTrackingMock can be used as Box<dyn IO>
     // in HttpSession tests (server.rs).
     use crate::protocols::{
-        raw_connect::ProxyDigest, GetProxyDigest, GetSocketDigest, GetTimingDigest, Peek, Shutdown,
-        SocketDigest, Ssl, TimingDigest, UniqueID, UniqueIDType,
+        raw_connect::ProxyDigest, GetProxyDigest, GetSocketDigest, GetTimingDigest,
+        GetTransportState, Peek, Shutdown, SocketDigest, Ssl, TimingDigest, TransportState,
+        UniqueID, UniqueIDType,
     };
 
     #[async_trait::async_trait]
@@ -119,6 +126,11 @@ pub(crate) mod test_util {
     }
     impl GetSocketDigest for FlushTrackingMock {
         fn get_socket_digest(&self) -> Option<Arc<SocketDigest>> {
+            None
+        }
+    }
+    impl GetTransportState for FlushTrackingMock {
+        fn get_transport_state(&self) -> Option<TransportState> {
             None
         }
     }

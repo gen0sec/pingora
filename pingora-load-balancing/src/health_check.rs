@@ -206,7 +206,7 @@ impl HttpHealthCheck<()> {
         let mut req = RequestHeader::build("GET", b"/", None).unwrap();
         req.append_header("Host", host).unwrap();
         let sni = if tls { host.into() } else { String::new() };
-        let mut peer_template = HttpPeer::new("0.0.0.0:1", tls, sni);
+        let mut peer_template = HttpPeer::new("0.0.0.0:1", tls, sni).unwrap();
         peer_template.options.connection_timeout = Some(Duration::from_secs(1));
         peer_template.options.read_timeout = Some(Duration::from_secs(1));
         HttpHealthCheck {
@@ -240,7 +240,7 @@ where
         let mut req = RequestHeader::build("GET", b"/", None).unwrap();
         req.append_header("Host", host).unwrap();
         let sni = if tls { host.into() } else { String::new() };
-        let mut peer_template = HttpPeer::new("0.0.0.0:1", tls, sni);
+        let mut peer_template = HttpPeer::new("0.0.0.0:1", tls, sni).unwrap();
         peer_template.options.connection_timeout = Some(Duration::from_secs(1));
         peer_template.options.read_timeout = Some(Duration::from_secs(1));
         HttpHealthCheck {
@@ -414,6 +414,21 @@ mod test {
     use crate::{discovery, Backends, SocketAddr};
     use async_trait::async_trait;
     use http::Extensions;
+
+    #[test]
+    fn test_health_counter_restarts_after_flip() {
+        let health = Health::default();
+
+        assert!(!health.observe_health(false, 2));
+        assert!(health.observe_health(false, 2));
+        assert!(!health.ready());
+
+        // Coming back takes the full threshold again
+        assert!(!health.observe_health(true, 2));
+        assert!(!health.ready());
+        assert!(health.observe_health(true, 2));
+        assert!(health.ready());
+    }
 
     #[tokio::test]
     async fn test_tcp_check() {

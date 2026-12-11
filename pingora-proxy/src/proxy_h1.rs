@@ -97,6 +97,11 @@ where
             }
         }
 
+        #[cfg(feature = "early_body_buffer")]
+        if session.is_body_buffered() {
+            req.remove_header(&header::EXPECT);
+        }
+
         // Reconcile and revalidate after request filters, which can mutate Host, URI, or target.
         if authority_policy.is_standard() {
             if let Err(e) = reconcile_upstream_authority(&mut req) {
@@ -119,8 +124,18 @@ where
 
         // A CONNECT has no content (RFC 9110 §9.3.6): when it may become a tunnel, anything the
         // client sends is tunnel data, which is only forwarded once a 2xx establishes it.
-        let has_body =
-            !(connect_tunnel && req.method == http::Method::CONNECT) && !session.is_body_empty();
+        // A filter may supply a body for a request that arrived without one.
+        let has_body = !(connect_tunnel && req.method == http::Method::CONNECT) && {
+            #[cfg(feature = "early_body_buffer")]
+            let body_empty = if session.is_body_buffered() {
+                session.get_buffered_body().is_none_or(Bytes::is_empty)
+            } else {
+                session.is_body_empty()
+            };
+            #[cfg(not(feature = "early_body_buffer"))]
+            let body_empty = session.is_body_empty();
+            !body_empty
+        };
         if let Err(e) = finalize_h1_upstream_request_framing(&mut req, has_body) {
             return (false, true, Some(e));
         }
@@ -272,7 +287,7 @@ where
         let mut request_done = false;
         let mut response_done = false;
         let mut upstream_can_reuse = true;
-        let mut send_error = None;
+        let mut send_error: Option<Box<Error>> = None;
         let mut upgraded = false;
 
         /* duplex mode, wait for either to complete */
@@ -328,7 +343,16 @@ where
                         Err(e) => {
                             // Push the error to downstream and then quit
                             // Don't care if send fails: downstream already gone
-                            let _ = tx.send(HttpTask::Failed(send_error.unwrap_or(e).into_up())).await;
+                            // An earlier upload failure keeps its type and retry decision, but
+                            // the read error is kept as context: it is why the response was cut
+                            // short.
+                            let e = e.into_up();
+                            let e = match send_error {
+                                Some(send_error) => send_error
+                                    .more_context(format!("then reading the response failed: {e}")),
+                                None => e,
+                            };
+                            let _ = tx.send(HttpTask::Failed(e.into_up())).await;
                             // A response read error means the HTTP/1 message boundary was not
                             // established successfully, so the connection cannot be reused.
                             return Ok(false)
@@ -337,6 +361,15 @@ where
                 },
 
                 body = rx.recv(), if !request_done => {
+                    // Only the end of the upgraded body (`UpgradedBody`), the downstream going
+                    // away (a dropped sender) or an unexpected task ends the request direction
+                    // of an upgraded connection. A plain `Body` task is the request's own
+                    // (pre-upgrade) body. For an empty request (a websocket GET) the downstream
+                    // queues its end before this loop starts, so the 101 can be read first. The
+                    // same holds for a body that is still being sent when the 101 arrives. That
+                    // end must not be taken for the end of the upgraded stream, or the
+                    // connection closes right after the 101.
+                    let pre_upgrade_end = matches!(body, Some(HttpTask::Body(_, true)));
                     match send_body_to1(client_session, body).await {
                         Ok(send_done) => {
                             request_done = send_done;
@@ -347,7 +380,13 @@ where
                                 && !(client_session.connect_tunnel_allowed()
                                     && client_session.tunnel_supports_half_close())
                             {
-                                response_done = true;
+                                if pre_upgrade_end {
+                                    // continue receiving the upgraded body, as when this end
+                                    // is handled before the 101
+                                    request_done = false;
+                                } else {
+                                    response_done = true;
+                                }
                             }
                         },
                         Err(e) => {
@@ -393,6 +432,8 @@ where
         <SV as ProxyHttp<DS>>::CTX: Send + Sync,
     {
         if serve_from_cache.should_discard_upstream() {
+            // The HTTP/1 producer stops reading at its first `is_end` task.
+            response_state.maybe_set_upstream_producer_done(initial_task.is_end());
             // Serving the cached response and discarding the upstream one; nothing
             // is written downstream this round, so return None and let the caller
             // continue.
@@ -411,6 +452,7 @@ where
                 break; // upstream closed
             }
         }
+        response_state.maybe_set_upstream_producer_done(tasks.iter().any(HttpTask::is_end));
 
         /* run filters before sending to downstream */
         let mut filtered_tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
@@ -438,15 +480,24 @@ where
             }
             // check error and abort
             // otherwise the error is surfaced via write_response_tasks()
-            if !serve_from_cache.should_send_to_downstream() {
+            if !serve_from_cache
+                .should_write_response(session.downstream_abandoned_during_cache_fill())
+            {
                 if let HttpTask::Failed(e) = task {
                     return Err(e);
+                }
+                if session.downstream_abandoned_during_cache_fill() {
+                    if serve_from_cache.abandoned_before_admission(&session.cache) {
+                        return Err(downstream_closed_before_cache_admission());
+                    }
+                    continue;
                 }
             }
             filtered_tasks.push(task);
         }
 
-        if !serve_from_cache.should_send_to_downstream() {
+        if !serve_from_cache.should_write_response(session.downstream_abandoned_during_cache_fill())
+        {
             // TODO: need to derive response_done from filtered_tasks in case downstream failed already
             return Ok(None);
         }
@@ -483,7 +534,9 @@ where
             mut downstream_custom_message_inject_rx,
         ) = if downstream_custom_message_writer.is_some() {
             let (inject_tx, inject_rx) = mpsc::channel::<Bytes>(CUSTOM_MESSAGE_QUEUE_SIZE);
-            (true, true, Some(inject_tx), Some(inject_rx))
+            let inject_rx =
+                (!session.downstream_abandoned_during_cache_fill()).then_some(inject_rx);
+            (true, true, Some(inject_tx), inject_rx)
         } else {
             (false, false, None, None)
         };
@@ -496,29 +549,32 @@ where
                 .await?;
         }
 
-        let mut downstream_state = DownstreamStateMachine::new(session.as_mut().is_body_done());
         // whether this CONNECT may become a tunnel
         let is_connect = session.downstream_session.connect_tunnel_allowed();
         // whether the client can end its side of that tunnel and still receive the other
         let half_close_tunnel =
             is_connect && session.downstream_session.tunnel_supports_half_close();
+        let (request_body_finished, buffer) = session.upstream_body_source();
+        let mut downstream_state = DownstreamStateMachine::for_proxy_attempt(
+            request_body_finished,
+            session.downstream_abandoned_during_cache_fill(),
+        );
 
-        let buffer = session.as_ref().get_retry_buffer();
+        // Keep is_body_empty() last: it initializes the H1 reader and must stay lazy when buffered.
+        #[cfg(feature = "early_body_buffer")]
+        let should_send_initial_body =
+            buffer.is_some() || session.is_body_buffered() || session.as_mut().is_body_empty();
+        #[cfg(not(feature = "early_body_buffer"))]
+        let should_send_initial_body = buffer.is_some() || session.as_mut().is_body_empty();
 
-        // retry, send buffer if it exists or body empty
-        if buffer.is_some() || session.as_mut().is_body_empty() {
+        // Send the final task for buffered empty bodies so H1 chunked framing is terminated.
+        if should_send_initial_body {
             let send_permit = tx
                 .reserve()
                 .await
                 .or_err(InternalError, "reserving body pipe")?;
-            self.send_body_to_pipe(
-                session,
-                buffer,
-                downstream_state.is_done(),
-                send_permit,
-                ctx,
-            )
-            .await?;
+            self.send_body_to_pipe(session, buffer, request_body_finished, send_permit, ctx)
+                .await?;
         }
 
         let mut response_state = ResponseStateMachine::new();
@@ -529,6 +585,7 @@ where
         let mut range_body_filter = proxy_cache::range_filter::RangeBodyFilter::new();
 
         let mut next_upstream_task: Option<HttpTask> = None;
+        let mut fill_cancellation = CacheFillCancellationState::new();
 
         /* duplex mode without caching
          * Read body from downstream while reading response from upstream
@@ -548,10 +605,15 @@ where
          * Usually there is no request body to read for cacheable request
          */
         while !downstream_state.is_done()
-            || !response_state.is_done()
+            || !session.response_work_done(&response_state)
             || downstream_custom_read && !downstream_state.is_errored()
-            || downstream_custom_write
+            || downstream_custom_write && !session.downstream_abandoned_during_cache_fill()
         {
+            let downstream_abandoned = session.downstream_abandoned_during_cache_fill();
+            if downstream_abandoned {
+                downstream_custom_message_inject_rx = None;
+            }
+            fill_cancellation.start_watching(downstream_abandoned, &session.cache);
             // reserve tx capacity ahead to avoid deadlock, see below
 
             let send_permit = tx
@@ -592,7 +654,19 @@ where
                                 || serve_from_cache.is_miss();
                             if wait_for_cache_fill {
                                 // ignore downstream error so that upstream can continue to write cache
-                                downstream_state.to_errored();
+                                if downstream_read_error_means_client_left(&e) {
+                                    self.abandon_downstream_for_cache_fill(
+                                        &serve_from_cache,
+                                        &mut downstream_state,
+                                        &mut response_state,
+                                        session,
+                                        ctx,
+                                    );
+                                } else {
+                                    // Any other read error, such as a timeout or a malformed
+                                    // body, leaves the client connected.
+                                    downstream_state.to_errored();
+                                }
                                 if !self.inner.suppress_proxy_warn_log(
                                     session,
                                     ctx,
@@ -619,7 +693,7 @@ where
                     // A CONNECT tunnel half-closes instead and keeps forwarding the response,
                     // where the transport allows it.
                     if body.is_none() && session.was_upgraded() && !half_close_tunnel {
-                        response_state.maybe_set_upstream_done(true);
+                        response_state.maybe_set_upstream_delivery_done(true);
                     }
                     // TODO: consider just drain this if serve_from_cache is set
                     let is_body_done = session.is_body_done();
@@ -661,7 +735,7 @@ where
                             // nothing sent downstream e.g. serve_from_cache
                             continue;
                         };
-                        response_state.maybe_set_upstream_done(response_done);
+                        response_state.maybe_set_upstream_delivery_done(response_done);
                         // unsuccessful upgrade response may force the request done
                         downstream_state.maybe_finished(session.is_body_done());
                         // a refused CONNECT never reads the data held back for the tunnel
@@ -670,11 +744,12 @@ where
                         );
                     } else {
                         debug!("empty upstream event");
-                        response_state.maybe_set_upstream_done(true);
+                        response_state.maybe_set_upstream_delivery_done(true);
                     }
                 },
 
-                task = rx.recv(), if !response_state.upstream_done() && next_upstream_task.is_none() => {
+                task = fill_cancellation.recv_upstream(&mut rx), if session.should_poll_upstream_tasks(&response_state) && next_upstream_task.is_none() => {
+                    let task = task?;
                     debug!("upstream event: {:?}", task);
                     if let Some(t) = task {
                         let upgraded = session.was_upgraded();
@@ -697,7 +772,7 @@ where
                             trace!("reset downstream state on upgrade");
                             downstream_state.reset();
                         }
-                        response_state.maybe_set_upstream_done(response_done);
+                        response_state.maybe_set_upstream_delivery_done(response_done);
                         // unsuccessful upgrade response (or end of upstream upgraded conn,
                         // which forces the body reader to complete) may force the request done
                         downstream_state.maybe_finished(session.is_body_done());
@@ -707,7 +782,13 @@ where
                         );
                     } else {
                         debug!("empty upstream event");
-                        response_state.maybe_set_upstream_done(true);
+                        if session.downstream_abandoned_during_cache_fill() {
+                            return Error::e_explain(
+                                InternalError,
+                                "upstream response task pipe closed before completion",
+                            );
+                        }
+                        response_state.maybe_set_upstream_delivery_done(true);
                     }
                 },
 
@@ -729,8 +810,14 @@ where
                             Ok(b) => response_state.maybe_set_cache_done(b),
                             Err(e) => if serve_from_cache.is_miss() {
                                 // give up writing to downstream but wait for upstream cache write to finish
-                                downstream_state.to_errored();
                                 response_state.maybe_set_cache_done(true);
+                                self.abandon_downstream_for_cache_fill(
+                                    &serve_from_cache,
+                                    &mut downstream_state,
+                                    &mut response_state,
+                                    session,
+                                    ctx,
+                                );
                                 if !self.inner.suppress_proxy_warn_log(
                                     session,
                                     ctx,
@@ -791,8 +878,14 @@ where
                                 }
                                 Err(e) => if serve_from_cache.is_miss() {
                                     // give up writing to downstream but wait for upstream cache write to finish
-                                    downstream_state.to_errored();
                                     response_state.maybe_set_cache_done(true);
+                                    self.abandon_downstream_for_cache_fill(
+                                        &serve_from_cache,
+                                        &mut downstream_state,
+                                        &mut response_state,
+                                        session,
+                                        ctx,
+                                    );
                                     if !self.inner.suppress_proxy_warn_log(
                                         session,
                                         ctx,
@@ -816,13 +909,13 @@ where
 
                         // Also poll for upstream tasks - if we get one, cancel the write and handle it.
                         // Only poll if there is no buffered task already waiting to be processed.
-                        upstream_task = rx.recv(), if !response_state.upstream_done() && serve_from_cache.is_on() && next_upstream_task.is_none() => {
+                        upstream_task = rx.recv(), if !response_state.upstream_delivery_done() && serve_from_cache.is_on() && next_upstream_task.is_none() => {
                             if let Some(t) = upstream_task {
                                 // Store this upstream task to be processed next iteration
                                 next_upstream_task = Some(t);
                                 continue;
                             } else {
-                                response_state.maybe_set_upstream_done(true);
+                                response_state.maybe_set_upstream_delivery_done(true);
                             }
                         }
                     }
@@ -848,7 +941,8 @@ where
                         .await?;
                 },
 
-                data = custom_inject_rx_recv, if downstream_custom_write => {
+                data = custom_inject_rx_recv,
+                    if downstream_custom_write && !session.downstream_abandoned_during_cache_fill() => {
                     match data.flatten() {
                         Some(data) => {
                             if let Some(ref mut custom_writer) = downstream_custom_message_writer {
@@ -905,7 +999,12 @@ where
         if !from_cache {
             if let Some(duration) = self.upstream_filter(session, &mut task, ctx).await? {
                 trace!("delaying upstream response for {duration:?}");
-                time::sleep(duration).await;
+                wait_for_upstream_delay(
+                    &session.cache,
+                    session.downstream_abandoned_during_cache_fill(),
+                    duration,
+                )
+                .await;
             }
 
             if let HttpTask::Header(header, _) = &task {
@@ -920,8 +1019,11 @@ where
                     .cache_http_task(session, &task, ctx, serve_from_cache)
                     .await
                 {
-                    session.cache.disable(NoCacheReason::StorageError);
-                    if serve_from_cache.is_miss_body() {
+                    let reason = session.cache_failure_reason(&e, NoCacheReason::StorageError);
+                    session.cache.disable(reason);
+                    if serve_from_cache.cache_write_failure_is_fatal(
+                        session.downstream_abandoned_during_cache_fill(),
+                    ) {
                         // if the response stream cache body during miss but write fails, it has to
                         // give up the entire request
                         return Err(e);
@@ -936,7 +1038,9 @@ where
                 }
             }
 
-            if !serve_from_cache.should_send_to_downstream() {
+            if !serve_from_cache
+                .should_write_response(session.downstream_abandoned_during_cache_fill())
+            {
                 return Ok(task);
             }
         } // else: cached/local response, no need to trigger upstream filters and caching
@@ -1210,7 +1314,17 @@ pub(crate) async fn send_body_to1(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{
+        cache_miss_session, drive_custom_sender_while_client_leaves, AbandonmentTiming,
+        CustomSenderOutcome, CustomWriteCalls, HeldCustomSenderProxy, RecordingCustomWriter,
+        WRITER_DEMAND_CACHE,
+    };
+    use crate::test_support::{
+        cache_miss_session_on, AbandonmentSignalProxy, CANCELLATION_WATCHED_STORAGE,
+    };
+    use pingora_cache::fill_cancellation::ERR_CACHE_FILL_CANCELLED;
     use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
     struct ResponseFilter101;
@@ -1317,5 +1431,713 @@ mod tests {
 
         assert_eq!(err.etype(), &InvalidHTTPHeader);
         assert_eq!(err.esource(), &ErrorSource::Upstream);
+    }
+
+    #[tokio::test]
+    async fn abandoned_downstream_does_not_wait_for_or_write_custom_messages() {
+        let outcome = run_custom_sender_while_client_leaves(
+            "/h1-held-custom-message",
+            AbandonmentTiming::BeforeAttempt,
+            true,
+        )
+        .await;
+        assert!(!outcome.result.unwrap());
+        assert!(!outcome.late_message_accepted);
+        assert_eq!(outcome.custom_writes, 0);
+        assert_eq!(outcome.custom_finishes, 0);
+    }
+
+    #[tokio::test]
+    async fn abandonment_closes_custom_sender_during_cache_fill() {
+        let outcome = run_custom_sender_while_client_leaves(
+            "/h1-custom-message-after-admission",
+            AbandonmentTiming::AfterAdmission,
+            true,
+        )
+        .await;
+        assert!(!outcome.result.unwrap());
+        assert!(!outcome.late_message_accepted);
+        assert_eq!(outcome.custom_writes, 0);
+        assert_eq!(outcome.custom_finishes, 0);
+        assert_eq!(outcome.abandonments, 1);
+        assert_eq!(outcome.released_writers, 1);
+    }
+
+    // The control: without the handling custom messages keep flowing and no demand is released.
+    #[tokio::test]
+    async fn abandonment_closes_custom_sender_during_cache_fill_without_abandonment_handling() {
+        let outcome = run_custom_sender_while_client_leaves(
+            "/h1-custom-message-after-admission-ungated",
+            AbandonmentTiming::AfterAdmission,
+            false,
+        )
+        .await;
+        assert!(!outcome.result.unwrap());
+        assert!(outcome.late_message_accepted);
+        assert_eq!(outcome.custom_writes, 1);
+        assert_eq!(outcome.custom_finishes, 1);
+        assert_eq!(outcome.abandonments, 0);
+        assert_eq!(outcome.released_writers, 0);
+    }
+
+    async fn run_custom_sender_while_client_leaves(
+        path: &str,
+        abandonment: AbandonmentTiming,
+        handles_abandonment: bool,
+    ) -> CustomSenderOutcome {
+        let (mut session, client) =
+            cache_miss_session(path, &abandonment, handles_abandonment).await;
+        let (inner, custom_sender, observed) = HeldCustomSenderProxy::new();
+        let proxy = HttpProxy::new(inner, Arc::new(ServerConf::default()));
+        let calls = Arc::new(CustomWriteCalls::default());
+        let mut custom_writer =
+            Some(Box::new(RecordingCustomWriter::new(Arc::clone(&calls)))
+                as Box<dyn CustomMessageWrite>);
+        let mut custom_reader = None;
+        let (request_tx, _request_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (response_tx, response_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let mut ctx = ();
+
+        let proxy_loop = proxy.proxy_handle_downstream(
+            &mut session,
+            request_tx,
+            response_rx,
+            &mut ctx,
+            &mut custom_writer,
+            &mut custom_reader,
+            Arc::new(AtomicU8::new(PipeState::Active as u8)),
+        );
+        let drive = drive_custom_sender_while_client_leaves(
+            custom_sender,
+            client,
+            response_tx,
+            abandonment,
+            false,
+            handles_abandonment,
+            &observed,
+        );
+
+        let (result, (late_message_accepted, _held_sender)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(proxy_loop, drive)
+            })
+            .await
+            .expect("H1 transport loop stayed open for the application's custom-message sender");
+
+        CustomSenderOutcome {
+            result,
+            late_message_accepted,
+            custom_writes: calls.writes(),
+            custom_finishes: calls.finishes(),
+            abandonments: observed.abandonments(),
+            released_writers: WRITER_DEMAND_CACHE.released_writers(path),
+        }
+    }
+
+    // A cancellation requested once the abandoned fill is parked on its upstream read wakes the loop.
+    #[tokio::test]
+    async fn abandoned_fill_is_cancelled_without_another_upstream_task() {
+        assert_cancellation_ends_admitted_fill(
+            "/h1-cancel-after-abandonment",
+            AbandonmentTiming::AfterAdmission,
+            false,
+        )
+        .await;
+    }
+
+    // A cancellation requested before the attempt starts ends the fill as soon as the writer exists.
+    #[tokio::test]
+    async fn fill_cancelled_before_the_attempt_ends_at_admission() {
+        assert_cancellation_ends_admitted_fill(
+            "/h1-cancel-before-attempt",
+            AbandonmentTiming::BeforeAttempt,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn detached_fill_cancellation_interrupts_body_pacing() {
+        assert_cancellation_ends_admitted_fill(
+            "/h1-cancel-during-detached-pacing",
+            AbandonmentTiming::AfterAdmission,
+            true,
+        )
+        .await;
+    }
+
+    async fn assert_cancellation_ends_admitted_fill(
+        path: &str,
+        abandonment: AbandonmentTiming,
+        pace_body: bool,
+    ) {
+        let (mut session, mut client) =
+            cache_miss_session_on(path, &abandonment, true, &*CANCELLATION_WATCHED_STORAGE).await;
+        let cancellation = CANCELLATION_WATCHED_STORAGE.cancellation_for(path);
+        assert!(!cancellation.is_cancelled(), "{path} was not fresh");
+        let cancel_before_attempt = matches!(abandonment, AbandonmentTiming::BeforeAttempt);
+        if cancel_before_attempt {
+            assert!(cancellation.cancel());
+        }
+        let inner = AbandonmentSignalProxy {
+            body_delay: pace_body.then_some(Duration::from_secs(65)),
+            ..Default::default()
+        };
+        let abandoned = Arc::clone(&inner.abandoned);
+        let body_delayed = Arc::clone(&inner.body_delayed);
+        let proxy = HttpProxy::new(inner, Arc::new(ServerConf::default()));
+        let mut custom_writer = None;
+        let mut custom_reader = None;
+        let (request_tx, _request_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (response_tx, response_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let mut ctx = ();
+
+        let proxy_loop = proxy.proxy_handle_downstream(
+            &mut session,
+            request_tx,
+            response_rx,
+            &mut ctx,
+            &mut custom_writer,
+            &mut custom_reader,
+            Arc::new(AtomicU8::new(PipeState::Active as u8)),
+        );
+        let drive = async {
+            let header = ResponseHeader::build(200, None).unwrap();
+            response_tx
+                .send(HttpTask::Header(Box::new(header), false))
+                .await
+                .unwrap();
+            if !cancel_before_attempt {
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    response.push(client.read_u8().await.unwrap());
+                }
+                drop(client);
+                abandoned.notified().await;
+                if pace_body {
+                    response_tx
+                        .send(HttpTask::Body(Some(Bytes::from_static(b"paced")), false))
+                        .await
+                        .unwrap();
+                    body_delayed.notified().await;
+                }
+                assert!(cancellation.cancel());
+            }
+            // Keep the upstream pipe open: only the cancellation may end the loop.
+            response_tx
+        };
+
+        let (result, _response_tx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(proxy_loop, drive)
+        })
+        .await
+        .expect("H1 transport loop kept waiting for upstream after the cancellation");
+
+        let error = result.unwrap_err();
+        assert_eq!(error.etype(), &ERR_CACHE_FILL_CANCELLED);
+        assert_eq!(error.retry, pingora_error::RetryType::Decided(false));
+        assert!(session.downstream_abandoned_during_cache_fill());
+        assert!(
+            session.cache.is_cache_admission_active(),
+            "the loop must leave the writer for the request to drop"
+        );
+    }
+
+    // Cancellation only interrupts waiting for the upstream: a response that is admitted and
+    // completed within one upstream batch is committed even though a cancellation was pending.
+    #[tokio::test]
+    async fn batched_complete_response_with_pacing_commits_despite_a_pending_cancellation() {
+        let header = ResponseHeader::build(200, None).unwrap();
+        let body = HttpTask::Body(Some(Bytes::from_static(b"complete")), true);
+        assert_batched_response_commits(
+            "/h1-cancel-before-batched-header-and-body",
+            vec![HttpTask::Header(Box::new(header), false), body],
+        )
+        .await;
+
+        let header = ResponseHeader::build(204, None).unwrap();
+        assert_batched_response_commits(
+            "/h1-cancel-before-batched-bodyless-header",
+            vec![HttpTask::Header(Box::new(header), true)],
+        )
+        .await;
+    }
+
+    /// Run the transport loop for an abandoned request with a pending cancellation whose whole
+    /// upstream response is already queued, so the writer is created and finished in one
+    /// `process_upstream_tasks` call.
+    async fn assert_batched_response_commits(path: &str, response: Vec<HttpTask>) {
+        let (mut session, _client) = cache_miss_session_on(
+            path,
+            &AbandonmentTiming::BeforeAttempt,
+            true,
+            &*CANCELLATION_WATCHED_STORAGE,
+        )
+        .await;
+        assert!(
+            !CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "{path} was not fresh"
+        );
+        let cancellation = CANCELLATION_WATCHED_STORAGE.cancellation_for(path);
+        assert!(cancellation.cancel(), "{path} was not fresh");
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy {
+                body_delay: Some(Duration::from_secs(65)),
+                ..Default::default()
+            },
+            Arc::new(ServerConf::default()),
+        );
+        let mut custom_writer = None;
+        let mut custom_reader = None;
+        let (request_tx, _request_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (response_tx, response_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        for task in response {
+            response_tx.try_send(task).unwrap();
+        }
+        drop(response_tx);
+        let mut ctx = ();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.proxy_handle_downstream(
+                &mut session,
+                request_tx,
+                response_rx,
+                &mut ctx,
+                &mut custom_writer,
+                &mut custom_reader,
+                Arc::new(AtomicU8::new(PipeState::Active as u8)),
+            ),
+        )
+        .await
+        .expect("H1 transport loop did not finish the queued response");
+
+        assert!(
+            !result.unwrap(),
+            "a complete batched response must end the loop normally"
+        );
+        assert!(
+            CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "a response that was already complete was discarded for an older cancellation"
+        );
+    }
+
+    // The final task can arrive while the loop is mid-batch: after an earlier poll has already
+    // taken the header out of the channel, a later poll finds a new final task and a pending
+    // cancellation ready at the same time. `should_write_response` gates every downstream write
+    // on the downstream not being abandoned, so a cancellation is only honored at all once the
+    // downstream is abandoned - this drives no output to `client`; a capacity-1 response channel
+    // supplies the synchronisation instead of a socket read.
+    #[tokio::test]
+    async fn queued_final_task_wins_a_cancellation_ready_in_the_same_poll() {
+        let path = "/h1-cancel-races-a-mid-batch-final-task";
+        let (mut session, _client) = cache_miss_session_on(
+            path,
+            &AbandonmentTiming::BeforeAttempt,
+            true,
+            &*CANCELLATION_WATCHED_STORAGE,
+        )
+        .await;
+        assert!(
+            !CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "{path} was not fresh"
+        );
+        let cancellation = CANCELLATION_WATCHED_STORAGE.cancellation_for(path);
+        assert!(!cancellation.is_cancelled(), "{path} was not fresh");
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let mut custom_writer = None;
+        let mut custom_reader = None;
+        let (request_tx, _request_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        // Capacity 1: the second `send` below can only complete once the loop has taken the
+        // header out of the channel, proving the loop is past the first batch and back at
+        // `recv_upstream` for the next poll.
+        let (response_tx, response_rx) = mpsc::channel(1);
+        let mut ctx = ();
+
+        let proxy_loop = proxy.proxy_handle_downstream(
+            &mut session,
+            request_tx,
+            response_rx,
+            &mut ctx,
+            &mut custom_writer,
+            &mut custom_reader,
+            Arc::new(AtomicU8::new(PipeState::Active as u8)),
+        );
+        let drive = async {
+            let header = ResponseHeader::build(200, None).unwrap();
+            response_tx
+                .send(HttpTask::Header(Box::new(header), false))
+                .await
+                .unwrap();
+
+            // Blocks until the loop consumes the header, freeing the one buffer slot.
+            response_tx
+                .send(HttpTask::Body(Some(Bytes::from_static(b"complete")), true))
+                .await
+                .unwrap();
+
+            // No `.await` between the send above resolving and this call: the final task is
+            // already in the channel before the cancellation becomes ready. `recv_upstream`
+            // counts the queue when it first observes the cancellation, so the task sits
+            // inside that snapshot and the loop delivers it instead of failing the fill.
+            assert!(cancellation.cancel());
+
+            response_tx
+        };
+
+        let (result, _response_tx) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(proxy_loop, drive)
+        })
+        .await
+        .expect("H1 transport loop did not finish the mid-batch response");
+
+        assert!(
+            !result.unwrap(),
+            "a task queued before the loop's next poll must win over a cancellation ready at the same time"
+        );
+        assert!(
+            CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "a response whose final task beat the cancellation to the same poll was discarded"
+        );
+    }
+
+    // Without the opt-in the proxy never watches for a cancellation: an application that
+    // cancels anyway sees its fill run to completion, as before cancellation existed.
+    #[tokio::test]
+    async fn cancellation_is_never_watched_without_the_opt_in() {
+        let path = "/h1-cancel-without-opt-in";
+        let (mut session, mut client) = cache_miss_session_on(
+            path,
+            &AbandonmentTiming::AfterAdmission,
+            true,
+            &*CANCELLATION_WATCHED_STORAGE,
+        )
+        .await;
+        session.set_handles_downstream_abandonment(false);
+        assert!(
+            !CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "{path} was not fresh"
+        );
+        let cancellation = CANCELLATION_WATCHED_STORAGE.cancellation_for(path);
+        assert!(!cancellation.is_cancelled(), "{path} was not fresh");
+        let inner = AbandonmentSignalProxy::default();
+        let abandoned = Arc::clone(&inner.abandoned);
+        let proxy = HttpProxy::new(inner, Arc::new(ServerConf::default()));
+        let mut custom_writer = None;
+        let mut custom_reader = None;
+        let (request_tx, _request_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (response_tx, response_rx) = mpsc::channel(TASK_BUFFER_SIZE);
+        let mut ctx = ();
+
+        let proxy_loop = proxy.proxy_handle_downstream(
+            &mut session,
+            request_tx,
+            response_rx,
+            &mut ctx,
+            &mut custom_writer,
+            &mut custom_reader,
+            Arc::new(AtomicU8::new(PipeState::Active as u8)),
+        );
+        let drive = async {
+            let header = ResponseHeader::build(200, None).unwrap();
+            response_tx
+                .send(HttpTask::Header(Box::new(header), false))
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") {
+                response.push(client.read_u8().await.unwrap());
+            }
+            drop(client);
+            assert!(cancellation.cancel());
+            response_tx
+                .send(HttpTask::Body(Some(Bytes::from_static(b"complete")), true))
+                .await
+                .unwrap();
+            // The upstream side closes its channel after the final task, like a finished
+            // upstream: without the opt-in the loop waits for that once the downstream failed.
+            drop(response_tx);
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(proxy_loop, drive)
+        })
+        .await
+        .expect("H1 transport loop did not finish a fill that did not opt in");
+
+        if let Err(error) = &result {
+            assert_ne!(
+                error.etype(),
+                &ERR_CACHE_FILL_CANCELLED,
+                "a request that did not opt in was cancelled"
+            );
+        }
+        assert!(!session.downstream_abandoned_during_cache_fill());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), abandoned.notified())
+                .await
+                .is_err(),
+            "the abandonment hook ran for a request that did not opt in"
+        );
+        assert!(
+            CANCELLATION_WATCHED_STORAGE.is_committed(path).await,
+            "a fill that did not opt in was discarded for a cancellation"
+        );
+    }
+
+    /// When the response read fails after the upload already failed, the reported error keeps
+    /// the upload error's type, source and retry decision, and says why the response failed.
+    #[tokio::test]
+    async fn response_read_error_after_upload_failure_keeps_both_errors() {
+        const REQUEST: &[u8] = b"POST / HTTP/1.1\r\ncontent-length: 5\r\n\r\n";
+        // Reads wait until the scripted writes are used up, so the upload fails first.
+        let upstream = tokio_test::io::Builder::new()
+            .write(REQUEST)
+            .write_error(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .read_error(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            .build();
+        let mut client_session = HttpSessionV1::new(Box::new(upstream));
+        let mut request = RequestHeader::build("POST", b"/", None).unwrap();
+        request.insert_header("content-length", "5").unwrap();
+        client_session
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let (tx_upstream, mut rx_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        let (tx_downstream, rx_downstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        tx_downstream
+            .send(HttpTask::Body(Some(Bytes::from_static(b"hello")), true))
+            .await
+            .unwrap();
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+
+        let reuse = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.proxy_handle_upstream(
+                &mut client_session,
+                tx_upstream,
+                rx_downstream,
+                pipe_state,
+            ),
+        )
+        .await
+        .expect("the upstream half did not finish")
+        .expect("the failure is reported through the task pipe");
+        assert!(!reuse);
+
+        let Some(HttpTask::Failed(e)) = rx_upstream.recv().await else {
+            panic!("expected a failed task");
+        };
+        assert_eq!(e.esource, ErrorSource::Upstream);
+        assert_eq!(e.etype(), &WriteError, "{e}");
+        let message = e.to_string();
+        assert!(
+            message.contains("then reading the response failed: Upstream "),
+            "{message}"
+        );
+        assert!(!message.contains("failed:  "), "{message}");
+    }
+
+    async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            head.push(byte[0]);
+        }
+    }
+
+    // For a request without a body, the downstream half queues `Body(None, true)` before the
+    // duplex loop starts, so the upstream half may read the 101 first. That pre-upgrade end of
+    // body must not end the upgraded stream.
+    #[tokio::test]
+    async fn upgraded_stream_survives_request_end_handled_after_101() {
+        use tokio::io::AsyncReadExt;
+        let proxy = HttpProxy::new(ResponseFilter101, Arc::new(ServerConf::default()));
+        let (stream, mut upstream) = tokio::io::duplex(1024);
+        let mut client = HttpSessionV1::new(Box::new(stream));
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("Host", "example.com").unwrap();
+        req.insert_header("Upgrade", "websocket").unwrap();
+        req.insert_header("Connection", "Upgrade").unwrap();
+        client.write_request_header(Box::new(req)).await.unwrap();
+        read_until_head_end(&mut upstream).await;
+        upstream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (to_downstream, mut from_upstream) = mpsc::channel(4);
+        let (to_upstream, from_downstream) = mpsc::channel(4);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let upstream_half =
+            proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream, pipe_state);
+
+        let driver = async move {
+            // The 101 is read before the request's end of body is handled.
+            let header = from_upstream.recv().await.unwrap();
+            assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+            to_upstream.send(HttpTask::Body(None, true)).await.unwrap();
+            let sent = to_upstream
+                .send(HttpTask::UpgradedBody(
+                    Some(Bytes::from_static(b"ping")),
+                    false,
+                ))
+                .await;
+            assert!(
+                sent.is_ok(),
+                "the upgraded stream ended on the pre-upgrade end of body"
+            );
+            let mut buf = [0u8; 4];
+            time::timeout(Duration::from_secs(5), upstream.read_exact(&mut buf))
+                .await
+                .expect("the upgraded body was not forwarded upstream")
+                .unwrap();
+            assert_eq!(&buf, b"ping");
+            // The downstream closing the upgraded stream still ends it.
+            to_upstream
+                .send(HttpTask::UpgradedBody(None, true))
+                .await
+                .unwrap();
+            (from_upstream, upstream)
+        };
+
+        let (result, _keep) = tokio::join!(upstream_half, driver);
+        result.unwrap();
+    }
+
+    /// The end of a bodyless upgrade request's body reaches the upstream half after it read the
+    /// 101, and the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_ends_after_101() {
+        assert_upgrade_tunnel_relays_data(None, false).await;
+    }
+
+    /// The end of a bodyless upgrade request's body reaches the upstream half before the 101, and
+    /// the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_ends_before_101() {
+        assert_upgrade_tunnel_relays_data(None, true).await;
+    }
+
+    /// The body of an upgrade request reaches the upstream half after it read the 101. The
+    /// upstream gets that body before the tunnel data, and the tunnel stays open.
+    #[tokio::test]
+    async fn upgrade_tunnel_stays_open_when_request_body_is_sent_after_101() {
+        assert_upgrade_tunnel_relays_data(Some(b"body"), false).await;
+    }
+
+    /// Drive the upstream half through an upgrade of a request with the body `request_body`, or
+    /// without a body if it is `None`, with the end of that body taken before or after the 101.
+    /// Check that the upstream gets the body before the tunnel data, and that the tunnel relays
+    /// data both ways until the downstream ends it.
+    async fn assert_upgrade_tunnel_relays_data(
+        request_body: Option<&'static [u8]>,
+        request_body_ends_before_101: bool,
+    ) {
+        let (upstream, mut origin) = tokio::io::duplex(4096);
+        let mut client_session = HttpSessionV1::new(Box::new(upstream));
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        request.insert_header("upgrade", "websocket").unwrap();
+        request.insert_header("connection", "Upgrade").unwrap();
+        if let Some(body) = request_body {
+            request.insert_header("content-length", body.len()).unwrap();
+        }
+        client_session
+            .write_request_header(Box::new(request))
+            .await
+            .unwrap();
+
+        let proxy = HttpProxy::new(
+            AbandonmentSignalProxy::default(),
+            Arc::new(ServerConf::default()),
+        );
+        let (tx_upstream, mut rx_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+        // A single slot, so that the slot frees once the upstream half took the task in it.
+        let (tx_downstream, rx_downstream) = mpsc::channel(1);
+        let pipe_state = Arc::new(AtomicU8::new(PipeState::Active as u8));
+        let proxy_loop = proxy.proxy_handle_upstream(
+            &mut client_session,
+            tx_upstream,
+            rx_downstream,
+            pipe_state,
+        );
+        tokio::pin!(proxy_loop);
+
+        let request_body_end = || HttpTask::Body(request_body.map(Bytes::from_static), true);
+        let tunnel = async {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(origin.read_u8().await.unwrap());
+            }
+            if request_body_ends_before_101 {
+                tx_downstream.send(request_body_end()).await.unwrap();
+                // The slot frees once the upstream half took the end.
+                drop(tx_downstream.reserve().await.unwrap());
+            }
+            origin
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // The upstream half forwards the 101 once it read it.
+            let Some(HttpTask::Header(header, _)) = rx_upstream.recv().await else {
+                panic!("expected the 101 header");
+            };
+            assert_eq!(header.status, 101);
+            if !request_body_ends_before_101 {
+                tx_downstream.send(request_body_end()).await.unwrap();
+            }
+
+            tx_downstream
+                .send(HttpTask::UpgradedBody(
+                    Some(Bytes::from_static(b"ping")),
+                    false,
+                ))
+                .await
+                .unwrap();
+            let mut body = vec![0; request_body.map_or(0, <[u8]>::len)];
+            origin.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, request_body.unwrap_or_default());
+            let mut ping = [0; 4];
+            origin.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+
+            origin.write_all(b"pong").await.unwrap();
+            let Some(HttpTask::UpgradedBody(Some(pong), _)) = rx_upstream.recv().await else {
+                panic!("expected the upgraded response body");
+            };
+            assert_eq!(pong, "pong");
+        };
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut proxy_loop => {
+                    panic!("the upstream half ended the tunnel before relaying data: {result:?}")
+                }
+                () = tunnel => {}
+            }
+        })
+        .await
+        .expect("the tunnel did not relay data both ways");
+
+        tx_downstream
+            .send(HttpTask::UpgradedBody(None, true))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), proxy_loop)
+            .await
+            .expect("the upstream half did not finish when the downstream ended the tunnel")
+            .expect("the tunnel ended cleanly");
     }
 }

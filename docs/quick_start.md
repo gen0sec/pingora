@@ -61,7 +61,7 @@ Any object that implements the `ProxyHttp` trait essentially defines how a reque
 the proxy. The only required method in the `ProxyHttp` trait is `upstream_peer()` which returns
 the address where the request should be proxied to.
 
-In the body of the `upstream_peer()`, let's use the `select()` method for the `LoadBalancer` to round-robin across the upstream IPs. In this example we use HTTPS to connect to the backends, so we also need to specify to `use_tls` and set the SNI when constructing our [`Peer`](user_guide/peer.md)) object.
+In the body of the `upstream_peer()`, let's use the `select()` method for the `LoadBalancer` to round-robin across the upstream IPs. In this example we use HTTPS to connect to the backends, so we also need to specify to `use_tls` and set the SNI when constructing our [`Peer`](user_guide/peer.md) object.
 
 ```rust
 #[async_trait]
@@ -85,7 +85,7 @@ impl ProxyHttp for LB {
         //   Use `false` for a plain-HTTP upstream (e.g. a local server).
         // - the SNI `one.one.one.one` must match the upstream's TLS certificate.
         //   When TLS is disabled the SNI is unused, so pass an empty string instead.
-        let peer = Box::new(HttpPeer::new(upstream, true, "one.one.one.one".to_string()));
+        let peer = Box::new(HttpPeer::new(upstream, true, "one.one.one.one".to_string())?);
         Ok(peer)
     }
 }
@@ -189,7 +189,7 @@ certificate, so leaving TLS enabled (as in the demo) causes the connection to
 fail with a `502`. Pass `false` for the `tls` argument and an empty SNI:
 
 ```rust
-        let peer = Box::new(HttpPeer::new(upstream, false, String::new()));
+        let peer = Box::new(HttpPeer::new(upstream, false, String::new())?);
 ```
 
 Finally, the `Host` header set in `upstream_request_filter()` is specific to the
