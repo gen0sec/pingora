@@ -1388,6 +1388,17 @@ impl Admission {
         self.after_pooled(runtime, key, idle_timeout, None);
     }
 
+    /// Whether any request of this connector ever queued.
+    #[inline]
+    pub(super) fn has_queued(&self) -> bool {
+        self.counters.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_queued(&self) {
+        self.counters.get_or_init(WaitingCounters::new);
+    }
+
     /// The shards with waiters counted in the slot of `key`, if any request of this connector
     /// ever queued.
     #[inline]
