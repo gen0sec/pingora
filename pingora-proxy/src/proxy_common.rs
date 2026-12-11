@@ -361,8 +361,57 @@ fn parse_host_authority(host: &http::HeaderValue) -> Result<http::uri::Authority
     })
 }
 
+/// Whether `req` carries a field that the upstream request sanitising can act on.
+///
+/// Every removal and every Connection nomination starts from one of these names, so a request
+/// without them is left unchanged by [`sanitize_h1_upstream_request_slow`] under every policy.
+/// Keep this list in step with `strip_standard_hop_by_hop_headers` and the upgrade arms.
+fn has_sanitised_header(req: &RequestHeader) -> bool {
+    req.headers.keys().any(|name| {
+        matches!(
+            name.as_str(),
+            "connection"
+                | "upgrade"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | KEEP_ALIVE
+                | PROXY_CONNECTION
+                | HTTP2_SETTINGS
+        )
+    })
+}
+
 /// Apply automatic request policy before application upstream request filtering.
+///
+/// A request with none of the fields in [`has_sanitised_header`] is forwarded as is.
 pub(crate) fn sanitize_h1_upstream_request(
+    req: &mut RequestHeader,
+    policy: HttpUpstreamRequestPolicy,
+    downstream_is_http11: bool,
+) -> Result<()> {
+    if has_sanitised_header(req) {
+        return sanitize_h1_upstream_request_slow(req, policy, downstream_is_http11);
+    }
+    #[cfg(debug_assertions)]
+    {
+        let mut shadow = req.clone();
+        let mut before = Vec::new();
+        req.header_to_h1_wire(&mut before);
+        let result = sanitize_h1_upstream_request_slow(&mut shadow, policy, downstream_is_http11);
+        let mut after = Vec::new();
+        shadow.header_to_h1_wire(&mut after);
+        assert!(
+            result.is_ok() && before == after,
+            "sanitising fast path disagrees with the slow path"
+        );
+    }
+    Ok(())
+}
+
+fn sanitize_h1_upstream_request_slow(
     req: &mut RequestHeader,
     policy: HttpUpstreamRequestPolicy,
     downstream_is_http11: bool,
@@ -901,20 +950,39 @@ mod tests {
             .join(", ");
         let mut header_sets: Vec<Vec<(&str, &str)>> = vec![
             vec![],
-            vec![("Host", "a.example"), ("User-Agent", "t"), ("Accept", "*/*")],
+            vec![
+                ("Host", "a.example"),
+                ("User-Agent", "t"),
+                ("Accept", "*/*"),
+            ],
             vec![
                 ("Host", "a.example"),
                 ("X-Dup", "1"),
                 ("x-dup", "2"),
                 ("X-Dup", "3"),
             ],
-            vec![("Host", "a.example"), ("Connection", "close"), ("X-Foo", "1")],
-            vec![("Connection", "close, X-Foo"), ("X-Foo", "1"), ("X-Bar", "2")],
+            vec![
+                ("Host", "a.example"),
+                ("Connection", "close"),
+                ("X-Foo", "1"),
+            ],
+            vec![
+                ("Connection", "close, X-Foo"),
+                ("X-Foo", "1"),
+                ("X-Bar", "2"),
+            ],
             vec![("Connection", "Keep-Alive"), ("Keep-Alive", "timeout=5")],
             vec![("Connection", "Upgrade"), ("Upgrade", "websocket")],
-            vec![("Connection", "Upgrade"), ("Upgrade", "h2c"), ("HTTP2-Settings", "AA")],
+            vec![
+                ("Connection", "Upgrade"),
+                ("Upgrade", "h2c"),
+                ("HTTP2-Settings", "AA"),
+            ],
             vec![("Upgrade", "WebSocket")],
-            vec![("Connection", "X-Forwarded-For"), ("X-Forwarded-For", "1.1.1.1")],
+            vec![
+                ("Connection", "X-Forwarded-For"),
+                ("X-Forwarded-For", "1.1.1.1"),
+            ],
             vec![("Connection", "host")],
             vec![("Connection", ":authority")],
             vec![("Connection", "\"X-Foo\""), ("X-Foo", "1")],
@@ -941,8 +1009,7 @@ mod tests {
                     let mut fast = request.clone();
                     let mut slow = request.clone();
                     let fast_result = sanitize_h1_upstream_request(&mut fast, policy, http11);
-                    let slow_result =
-                        sanitize_h1_upstream_request_slow(&mut slow, policy, http11);
+                    let slow_result = sanitize_h1_upstream_request_slow(&mut slow, policy, http11);
                     let context = format!("{policy:?} http11={http11} {headers:?}");
                     assert_eq!(
                         fast_result.as_ref().map_err(|e| e.etype().clone()),
