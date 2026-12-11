@@ -64,7 +64,6 @@ impl BodyWrite for RecordingBodyWriter {
 
 struct CustomProxy;
 
-#[async_trait]
 impl ProxyHttp<IdleSession> for CustomProxy {
     type CTX = ();
 

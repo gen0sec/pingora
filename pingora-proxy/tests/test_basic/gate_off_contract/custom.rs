@@ -17,7 +17,6 @@
 //! test runs its own proxy service; they share one in-memory cache, keyed by path.
 
 use super::*;
-use async_trait::async_trait;
 use pingora_cache::{CacheKey, CacheMeta, CachePhase, MemCache, RespCacheable};
 use pingora_core::apps::{HttpServerApp, HttpServerOptions};
 use pingora_core::protocols::http::custom::server::Session as DownstreamSession;
@@ -149,7 +148,6 @@ struct ContractProxy {
     observed: Arc<Observed>,
 }
 
-#[async_trait]
 impl<DS: DownstreamSession> ProxyHttp<DS> for ContractProxy {
     type CTX = ();
 

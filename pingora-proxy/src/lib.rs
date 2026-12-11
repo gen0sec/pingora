@@ -2716,7 +2716,6 @@ mod tests {
 
     struct DefaultRetryProxy;
 
-    #[async_trait]
     impl ProxyHttp for DefaultRetryProxy {
         type CTX = ();
 
@@ -3543,7 +3542,6 @@ mod tests {
 
     struct NoopProxy;
 
-    #[async_trait]
     impl ProxyHttp for NoopProxy {
         type CTX = ();
         fn new_ctx(&self) -> Self::CTX {}
@@ -3577,6 +3575,45 @@ mod tests {
         assert!(
             std::mem::size_of_val(&fut) > 16,
             "process_new_http returns a boxed future"
+        );
+    }
+
+    struct HoldingProxy;
+
+    impl ProxyHttp for HoldingProxy {
+        type CTX = ();
+        fn new_ctx(&self) -> Self::CTX {}
+        async fn upstream_peer(
+            &self,
+            _session: &mut Session,
+            _ctx: &mut Self::CTX,
+        ) -> Result<Box<HttpPeer>> {
+            Err(Error::new(InternalError))
+        }
+        async fn request_filter(
+            &self,
+            _session: &mut Session,
+            _ctx: &mut Self::CTX,
+        ) -> Result<bool> {
+            let held = [0u8; 2048];
+            std::future::ready(()).await;
+            std::hint::black_box(&held);
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn hook_futures_are_not_boxed() {
+        let proxy = HoldingProxy;
+        let mut session = Session::new_h1(Box::new(L4Stream::from(VirtualSocketStream::new(
+            Box::new(PendingVirtualSocket),
+        ))));
+        let mut ctx = ();
+        let fut = proxy.request_filter(&mut session, &mut ctx);
+        // a boxed future is a 16-byte fat pointer; an unboxed one holds the 2 KiB array
+        assert!(
+            std::mem::size_of_val(&fut) >= 2048,
+            "request_filter returns a boxed future"
         );
     }
 
@@ -3746,7 +3783,6 @@ mod tests {
         seen_in_request_filter: Arc<std::sync::OnceLock<bool>>,
     }
 
-    #[async_trait]
     impl ProxyHttp for AbandonmentOptInProxy {
         type CTX = bool;
 
@@ -3826,7 +3862,6 @@ mod tests {
         /// the default regardless of the error's etype.
         struct OverrideProxy(bool);
 
-        #[async_trait]
         impl ProxyHttp for OverrideProxy {
             type CTX = ();
             fn new_ctx(&self) -> Self::CTX {}
@@ -4159,7 +4194,6 @@ mod tests {
             connect_errors: Mutex<Vec<ErrorType>>,
         }
 
-        #[async_trait]
         impl ProxyHttp for HookProxy {
             type CTX = ();
             fn new_ctx(&self) {}

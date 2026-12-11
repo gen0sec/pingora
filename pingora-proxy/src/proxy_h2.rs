@@ -1725,7 +1725,6 @@ mod tests {
         downstream_cache_warnings: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
     impl ProxyHttp for FailingBodyFilter {
         type CTX = ();
 
@@ -2404,7 +2403,6 @@ mod tests {
         upstream_source: bool,
     }
 
-    #[async_trait]
     impl ProxyHttp for RejectingBodyFilter {
         type CTX = ();
 

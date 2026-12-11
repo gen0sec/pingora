@@ -229,7 +229,6 @@ async fn upstream(
 #[derive(Default)]
 struct DisableCacheInBodyFilter;
 
-#[async_trait]
 impl ProxyHttp for DisableCacheInBodyFilter {
     type CTX = ();
 
@@ -373,7 +372,6 @@ struct ObserveStreamedBody {
     abandoned: Arc<tokio::sync::Notify>,
 }
 
-#[async_trait]
 impl ProxyHttp for ObserveStreamedBody {
     type CTX = ();
 

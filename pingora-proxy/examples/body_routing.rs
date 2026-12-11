@@ -35,7 +35,6 @@
 //! Uses httpbin.org as the upstream — its `/post` endpoint echoes back the
 //! request body, so you can verify mutations in the response.
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use log::info;
 use std::time::Duration;
@@ -55,7 +54,6 @@ pub struct MyCtx {
     bytes_received: usize,
 }
 
-#[async_trait]
 impl ProxyHttp for MyProxy {
     type CTX = MyCtx;
     fn new_ctx(&self) -> Self::CTX {

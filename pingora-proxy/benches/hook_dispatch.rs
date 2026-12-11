@@ -20,7 +20,6 @@
 //! prints the size of the future the hook returns: 16 bytes for a boxed future, the state size
 //! for an unboxed one.
 
-use async_trait::async_trait;
 use criterion::{criterion_group, criterion_main, Criterion};
 use pingora_core::protocols::Stream;
 use pingora_core::upstreams::peer::HttpPeer;
@@ -31,7 +30,6 @@ use std::hint::black_box;
 
 struct Probe<const N: usize>;
 
-#[async_trait]
 impl<const N: usize> ProxyHttp for Probe<N> {
     type CTX = ();
 

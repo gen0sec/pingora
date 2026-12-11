@@ -2759,7 +2759,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ProxyHttp for TestProxy {
         type CTX = ();
 
@@ -2794,7 +2793,6 @@ mod tests {
 
     struct FailingCustomForwardingProxy;
 
-    #[async_trait]
     impl ProxyHttp for FailingCustomForwardingProxy {
         type CTX = ();
 

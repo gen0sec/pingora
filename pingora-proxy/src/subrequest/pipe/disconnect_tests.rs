@@ -1723,7 +1723,6 @@ struct IdleProbeProxy {
     idle_ended: Arc<AtomicBool>,
 }
 
-#[async_trait]
 impl ProxyHttp for IdleProbeProxy {
     type CTX = ();
 

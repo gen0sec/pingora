@@ -43,7 +43,6 @@ struct RecordingDownstream {
 
 struct CustomDownstreamProxy(Option<Arc<AtomicUsize>>);
 
-#[async_trait]
 impl ProxyHttp<RecordingDownstream> for CustomDownstreamProxy {
     type CTX = ();
 

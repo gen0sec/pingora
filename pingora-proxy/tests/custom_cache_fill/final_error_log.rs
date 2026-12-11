@@ -68,7 +68,6 @@ fn final_error_logs(path: &str) -> Vec<String> {
 /// [`CacheFillProxy`] with an application `fail_to_proxy` that reports [`OVERRIDE_STATUS`].
 struct FailToProxyOverride(CacheFillProxy);
 
-#[async_trait]
 impl ProxyHttp for FailToProxyOverride {
     type CTX = ();
 
