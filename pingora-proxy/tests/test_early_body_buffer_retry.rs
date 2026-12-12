@@ -22,7 +22,6 @@
 
 #![cfg(feature = "early_body_buffer")]
 
-use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::prelude::HttpPeer;
@@ -283,7 +282,6 @@ struct Ctx {
     attempt: usize,
 }
 
-#[async_trait]
 impl ProxyHttp for EarlyBufferProxy {
     type CTX = Ctx;
     fn new_ctx(&self) -> Ctx {
@@ -414,7 +412,6 @@ impl ProxyHttp for EarlyBufferProxy {
     }
 }
 
-#[async_trait]
 impl ProxyHttp for DefaultRetryEarlyBufferProxy {
     type CTX = Ctx;
 
@@ -1401,7 +1398,6 @@ struct AbandonmentOrderProxy {
     opted_in_before_buffering: Arc<AtomicBool>,
 }
 
-#[async_trait]
 impl ProxyHttp for AbandonmentOrderProxy {
     type CTX = ();
 

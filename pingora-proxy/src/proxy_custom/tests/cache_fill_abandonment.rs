@@ -36,7 +36,6 @@ struct CacheFillCallbackProxy {
     upstream_informational_response_notify: Arc<tokio::sync::Notify>,
 }
 
-#[async_trait]
 impl ProxyHttp for CacheFillCallbackProxy {
     type CTX = ();
 

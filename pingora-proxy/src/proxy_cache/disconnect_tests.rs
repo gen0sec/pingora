@@ -89,7 +89,6 @@ impl Drop for StalledHit {
 
 struct CacheHitProxy;
 
-#[async_trait]
 impl ProxyHttp for CacheHitProxy {
     type CTX = ();
 

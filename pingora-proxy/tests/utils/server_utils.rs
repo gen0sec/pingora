@@ -131,7 +131,6 @@ fn response_filter_common(
     Ok(())
 }
 
-#[async_trait]
 #[cfg(feature = "any_tls")]
 impl ProxyHttp for ExampleProxyHttps {
     type CTX = CTX;
@@ -288,7 +287,6 @@ pub fn suppress_proxy_warn_log_calls() -> usize {
     SUPPRESS_PROXY_WARN_LOG_CALLS.load(Ordering::Relaxed)
 }
 
-#[async_trait]
 impl ProxyHttp for ExampleProxyHttp {
     type CTX = CTX;
     fn new_ctx(&self) -> Self::CTX {
@@ -1738,7 +1736,6 @@ pub fn forced_retry_error_hook_calls(path: &str) -> usize {
         .unwrap_or_default()
 }
 
-#[async_trait]
 impl ProxyHttp for ExampleProxyCache {
     type CTX = CacheCTX;
     fn new_ctx(&self) -> Self::CTX {

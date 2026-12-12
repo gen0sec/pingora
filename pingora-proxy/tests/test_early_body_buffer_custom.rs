@@ -259,7 +259,6 @@ struct CustomBufferProxy {
     body_filter_calls: Arc<AtomicUsize>,
 }
 
-#[async_trait]
 impl ProxyHttp for CustomBufferProxy {
     type CTX = ();
 

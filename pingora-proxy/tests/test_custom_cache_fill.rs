@@ -104,7 +104,6 @@ struct CacheFillProxy {
     handles_abandonment: bool,
 }
 
-#[async_trait]
 impl<DS: DownstreamSession> ProxyHttp<DS> for CacheFillProxy {
     type CTX = ();
 

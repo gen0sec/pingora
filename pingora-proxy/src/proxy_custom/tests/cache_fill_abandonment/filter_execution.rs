@@ -36,7 +36,6 @@ struct ResponseHookProxy {
     calls: Arc<ResponseHookCalls>,
 }
 
-#[async_trait]
 impl ProxyHttp for ResponseHookProxy {
     type CTX = ();
 

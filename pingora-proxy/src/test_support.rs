@@ -492,7 +492,6 @@ impl HeldCustomSenderProxy {
     }
 }
 
-#[async_trait]
 impl ProxyHttp for HeldCustomSenderProxy {
     type CTX = ();
 
@@ -565,7 +564,6 @@ pub(crate) struct AbandonmentSignalProxy {
     pub(crate) body_delayed: Arc<tokio::sync::Notify>,
 }
 
-#[async_trait]
 impl ProxyHttp for AbandonmentSignalProxy {
     type CTX = ();
 

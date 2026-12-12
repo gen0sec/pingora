@@ -10,7 +10,6 @@ In the following example, the proxy sends traffic to 1.0.0.1 only when the reque
 ```Rust
 pub struct MyGateway;
 
-#[async_trait]
 impl ProxyHttp for MyGateway {
     type CTX = ();
     fn new_ctx(&self) -> Self::CTX {}
@@ -40,7 +39,6 @@ impl ProxyHttp for MyGateway {
 Both request and response headers can be added, removed or modified in their corresponding phases. In the following example, we add logic to the `response_filter` phase to update the `Server` header and remove the `alt-svc` header.
 
 ```Rust
-#[async_trait]
 impl ProxyHttp for MyGateway {
     ...
     async fn response_filter(
@@ -74,7 +72,6 @@ fn check_login(req: &pingora_http::RequestHeader) -> bool {
     req.headers.get("Authorization").map(|v| v.as_bytes()) == Some(b"password")
 }
 
-#[async_trait]
 impl ProxyHttp for MyGateway {
     ...
     async fn request_filter(&self, session: &mut Session, _ctx: &mut Self::CTX) -> Result<bool> {
@@ -100,7 +97,6 @@ pub struct MyGateway {
     req_metric: prometheus::IntCounter,
 }
 
-#[async_trait]
 impl ProxyHttp for MyGateway {
     ...
     async fn logging(
