@@ -22,6 +22,11 @@ path = "src/lib.rs"
 name = "shutdown_signal"
 harness = false
 
+[[bench]]
+name = "sanitize_upstream_request"
+harness = false
+required-features = ["bench_internals"]
+
 [dependencies]
 pingora-error = { version = "0.9.0", path = "../pingora-error" }
 pingora-core = { version = "0.9.0", path = "../pingora-core", default-features = false }
@@ -64,6 +69,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 tempfile = "3"
+criterion = "0.7"
 
 [target.'cfg(unix)'.dev-dependencies]
 hyperlocal = "0.9"
@@ -86,6 +92,8 @@ upstream_modules = []
 connection_filter = ["pingora-core/connection_filter"]
 trace = ["pingora-cache/trace"]
 early_body_buffer = ["dep:pingora-timeout"]
+# Exposes private hot-path functions to the criterion benches. Not a public API.
+bench_internals = []
 
 [[example]]
 name = "connection_filter"

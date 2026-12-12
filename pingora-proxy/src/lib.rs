@@ -110,6 +110,23 @@ pub mod subrequest;
 #[cfg(test)]
 mod test_support;
 
+/// Private hot-path functions exposed to the criterion benches. Not a public API.
+#[cfg(feature = "bench_internals")]
+#[doc(hidden)]
+pub mod bench_internals {
+    use pingora_core::upstreams::peer::HttpUpstreamRequestPolicy;
+    use pingora_error::Result;
+    use pingora_http::RequestHeader;
+
+    pub fn sanitize_upstream_request(
+        req: &mut RequestHeader,
+        policy: HttpUpstreamRequestPolicy,
+        downstream_is_http11: bool,
+    ) -> Result<()> {
+        crate::proxy_common::sanitize_h1_upstream_request(req, policy, downstream_is_http11)
+    }
+}
+
 use subrequest::{BodyMode, Ctx as SubrequestCtx};
 
 pub use proxy_cache::range_filter::{range_header_filter, MultiRangeInfo, RangeType};
