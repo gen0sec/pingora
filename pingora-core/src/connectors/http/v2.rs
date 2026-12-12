@@ -1450,6 +1450,7 @@ mod tests {
     /// the client cancels over the life of the connection, the late frames must not close it and
     /// fail the requests in flight on it.
     #[tokio::test]
+    #[ignore = "needs an h2 that discards late frames on forgotten streams (hyperium/h2#983); no release has it"]
     async fn test_h2_late_frames_on_cancelled_streams_keep_connection() {
         use raw_h2_server::*;
 
