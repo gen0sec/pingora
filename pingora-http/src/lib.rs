@@ -23,7 +23,7 @@
 #![allow(clippy::new_without_default)]
 
 use bytes::BufMut;
-use http::header::{AsHeaderName, HeaderName, HeaderValue};
+use http::header::{AsHeaderName, Entry as HEntry, HeaderName, HeaderValue};
 use http::request::Builder as ReqBuilder;
 use http::request::Parts as ReqParts;
 use http::response::Builder as RespBuilder;
@@ -84,6 +84,114 @@ This idea is inspaired by hyper @nox
 */
 type CaseMap = HMap<CaseHeaderName>;
 
+/// The longest case-name list that is scanned linearly. A longer one is promoted to a
+/// [`CaseMap`] before any operation that would scan it.
+const CASE_LIST_SCAN_MAX: usize = 64;
+
+/// The received spelling of every header name.
+///
+/// `List` holds one name per item of the value map's `iter()`, in that order. It mirrors how
+/// `http` places values: a new value of an existing name goes to the end of that name's run,
+/// `insert` keeps the run's position, and `remove` moves the last run into the gap. `Map` is
+/// a second `HeaderMap` that `http` keeps in the same order by itself.
+#[derive(Debug, Clone)]
+enum CaseNames {
+    List(Vec<CaseHeaderName>),
+    Map(CaseMap),
+}
+
+impl CaseNames {
+    fn new(size_hint: Option<usize>) -> Self {
+        CaseNames::List(Vec::with_capacity(std::cmp::min(
+            http_header_map_upper_bound(size_hint),
+            CASE_LIST_SCAN_MAX + 1,
+        )))
+    }
+
+    /// Turn a list that is too long to scan into a map.
+    fn promote<T>(&mut self, value_map: &HMap<T>) {
+        let CaseNames::List(list) = self else {
+            return;
+        };
+        if list.len() < CASE_LIST_SCAN_MAX {
+            return;
+        }
+        debug_assert_eq!(list.len(), value_map.len());
+        let mut map = CaseMap::with_capacity(list.len() + 1);
+        for ((name, _), case) in value_map.iter().zip(list.drain(..)) {
+            // At most CASE_LIST_SCAN_MAX + 1 entries, far below `http`'s MAX_SIZE.
+            let appended = map.try_append(name.clone(), case);
+            debug_assert!(appended.is_ok());
+        }
+        *self = CaseNames::Map(map);
+    }
+
+    #[cfg(test)]
+    fn force_map<T>(&mut self, value_map: &HMap<T>) {
+        if let CaseNames::List(list) = self {
+            let mut map = CaseMap::with_capacity(list.len() + 1);
+            for ((name, _), case) in value_map.iter().zip(list.drain(..)) {
+                map.try_append(name.clone(), case).unwrap();
+            }
+            *self = CaseNames::Map(map);
+        }
+    }
+
+    /// The name to write for the `index`-th item of the value map, or `None` if the list does
+    /// not hold the key's name there.
+    fn case_name_at(&self, index: usize, key: &HeaderName) -> Option<&CaseHeaderName> {
+        match self {
+            CaseNames::List(list) => list.get(index).filter(|case| is_case_variant(case, key)),
+            CaseNames::Map(_) => None,
+        }
+    }
+}
+
+/// Start and end of the run of `name` in `list`. `start == end` if the name is not there.
+fn case_run(list: &[CaseHeaderName], name: &[u8]) -> (usize, usize) {
+    let is_name = |case: &CaseHeaderName| case.as_slice().eq_ignore_ascii_case(name);
+    let Some(start) = list.iter().position(is_name) else {
+        return (list.len(), list.len());
+    };
+    let len = list[start..]
+        .iter()
+        .take_while(|case| is_name(case))
+        .count();
+    (start, start + len)
+}
+
+/// Mirror `HeaderMap::remove`: the last run takes the place of the removed one.
+fn remove_case_run(list: &mut Vec<CaseHeaderName>, name: &[u8]) {
+    let (start, end) = case_run(list, name);
+    debug_assert!(start < end, "removed name is missing from the case list");
+    if start == end {
+        return;
+    }
+    if end == list.len() {
+        list.truncate(start);
+        return;
+    }
+    let tail_start = {
+        let last = list[list.len() - 1].as_slice();
+        list.iter()
+            .rposition(|case| !case.as_slice().eq_ignore_ascii_case(last))
+            .map_or(0, |i| i + 1)
+    };
+    debug_assert!(tail_start >= end);
+    if tail_start < end {
+        return;
+    }
+    if end - start == list.len() - tail_start {
+        for i in 0..end - start {
+            list.swap(start + i, tail_start + i);
+        }
+        list.truncate(tail_start);
+    } else {
+        let tail: Vec<CaseHeaderName> = list.drain(tail_start..).collect();
+        list.splice(start..end, tail);
+    }
+}
+
 pub enum HeaderNameVariant<'a> {
     Case(&'a CaseHeaderName),
     Titled(&'a str),
@@ -107,7 +215,7 @@ pub enum HeaderNameVariant<'a> {
 #[derive(Debug)]
 pub struct RequestHeader {
     base: ReqParts,
-    header_name_map: Option<CaseMap>,
+    header_name_map: Option<CaseNames>,
     raw_target: RawTarget,
     // whether we send END_STREAM with HEADERS for h2 requests
     send_end_stream: bool,
@@ -190,9 +298,7 @@ impl RequestHeader {
         size_hint: Option<usize>,
     ) -> Result<Self> {
         let mut req = Self::build_no_case(method, path, size_hint)?;
-        req.header_name_map = Some(CaseMap::with_capacity(http_header_map_upper_bound(
-            size_hint,
-        )));
+        req.header_name_map = Some(CaseNames::new(size_hint));
         Ok(req)
     }
 
@@ -289,20 +395,34 @@ impl RequestHeader {
         let key_map = self.header_name_map.as_ref();
         let value_map = &self.base.headers;
 
-        if let Some(key_map) = key_map {
-            let iter = key_map.iter().zip(value_map.iter());
-            for ((header, case_header), (header2, val)) in iter {
-                if header != header2 {
-                    // in case the header iteration order changes in future versions of HMap
-                    panic!("header iter mismatch {}, {}", header, header2)
+        match key_map {
+            Some(names @ CaseNames::List(_)) => {
+                for (i, (header, val)) in value_map.iter().enumerate() {
+                    match names.case_name_at(i, header) {
+                        Some(case_header) => f(HeaderNameVariant::Case(case_header), val)?,
+                        None => {
+                            debug_assert!(false, "case list out of step with the headers");
+                            f(HeaderNameVariant::Titled(titled_or_key(header)), val)?;
+                        }
+                    }
                 }
-                f(HeaderNameVariant::Case(case_header), val)?;
             }
-        } else {
-            for (header, value) in value_map {
-                let titled_header =
-                    case_header_name::titled_header_name_str(header).unwrap_or(header.as_str());
-                f(HeaderNameVariant::Titled(titled_header), value)?;
+            Some(CaseNames::Map(key_map)) => {
+                let iter = key_map.iter().zip(value_map.iter());
+                for ((header, case_header), (header2, val)) in iter {
+                    if header != header2 {
+                        // in case the header iteration order changes in future versions of HMap
+                        panic!("header iter mismatch {}, {}", header, header2)
+                    }
+                    f(HeaderNameVariant::Case(case_header), val)?;
+                }
+            }
+            None => {
+                for (header, value) in value_map {
+                    let titled_header =
+                        case_header_name::titled_header_name_str(header).unwrap_or(header.as_str());
+                    f(HeaderNameVariant::Titled(titled_header), value)?;
+                }
             }
         }
 
@@ -475,7 +595,7 @@ impl From<RequestHeader> for ReqParts {
 pub struct ResponseHeader {
     base: RespParts,
     // an ordered header map to store the original case of each header name
-    header_name_map: Option<CaseMap>,
+    header_name_map: Option<CaseNames>,
     // the reason phrase of the response, if unset, a default one will be used
     reason_phrase: Option<String>,
 }
@@ -530,9 +650,7 @@ impl From<Box<ResponseHeader>> for Box<RespParts> {
 impl ResponseHeader {
     fn new(size_hint: Option<usize>) -> Self {
         let mut resp_header = Self::new_no_case(size_hint);
-        resp_header.header_name_map = Some(CaseMap::with_capacity(http_header_map_upper_bound(
-            size_hint,
-        )));
+        resp_header.header_name_map = Some(CaseNames::new(size_hint));
         resp_header
     }
 
@@ -643,20 +761,34 @@ impl ResponseHeader {
         let key_map = self.header_name_map.as_ref();
         let value_map = &self.base.headers;
 
-        if let Some(key_map) = key_map {
-            let iter = key_map.iter().zip(value_map.iter());
-            for ((header, case_header), (header2, val)) in iter {
-                if header != header2 {
-                    // in case the header iteration order changes in future versions of HMap
-                    panic!("header iter mismatch {}, {}", header, header2)
+        match key_map {
+            Some(names @ CaseNames::List(_)) => {
+                for (i, (header, val)) in value_map.iter().enumerate() {
+                    match names.case_name_at(i, header) {
+                        Some(case_header) => f(HeaderNameVariant::Case(case_header), val)?,
+                        None => {
+                            debug_assert!(false, "case list out of step with the headers");
+                            f(HeaderNameVariant::Titled(titled_or_key(header)), val)?;
+                        }
+                    }
                 }
-                f(HeaderNameVariant::Case(case_header), val)?;
             }
-        } else {
-            for (header, value) in value_map {
-                let titled_header =
-                    case_header_name::titled_header_name_str(header).unwrap_or(header.as_str());
-                f(HeaderNameVariant::Titled(titled_header), value)?;
+            Some(CaseNames::Map(key_map)) => {
+                let iter = key_map.iter().zip(value_map.iter());
+                for ((header, case_header), (header2, val)) in iter {
+                    if header != header2 {
+                        // in case the header iteration order changes in future versions of HMap
+                        panic!("header iter mismatch {}, {}", header, header2)
+                    }
+                    f(HeaderNameVariant::Case(case_header), val)?;
+                }
+            }
+            None => {
+                for (header, value) in value_map {
+                    let titled_header =
+                        case_header_name::titled_header_name_str(header).unwrap_or(header.as_str());
+                    f(HeaderNameVariant::Titled(titled_header), value)?;
+                }
             }
         }
 
@@ -870,7 +1002,7 @@ fn http_header_map_upper_bound(size_hint: Option<usize>) -> usize {
 
 #[inline]
 fn append_header_value<T>(
-    name_map: Option<&mut CaseMap>,
+    names: Option<&mut CaseNames>,
     value_map: &mut HMap<T>,
     name: impl IntoCaseHeaderName,
     value: T,
@@ -880,26 +1012,58 @@ fn append_header_value<T>(
         .as_slice()
         .try_into()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
-    // store the original case in the map
-    if let Some(name_map) = name_map {
-        // Use the non-panicking `try_append`: the infallible `append` calls
-        // `.expect("size overflows MAX_SIZE")` internally, which would abort the
-        // process if the case map ever exceeded `http`'s `MAX_SIZE` (1 << 15).
-        name_map
-            .try_append(header_name.clone(), case_header_name)
-            .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+    let Some(names) = names else {
+        return value_map.try_append(header_name, value).or_err(
+            InvalidHTTPHeader,
+            "header value map size overflows MAX_SIZE",
+        );
+    };
+    names.promote(value_map);
+    match names {
+        CaseNames::Map(name_map) => {
+            // store the original case in the map
+            // Use the non-panicking `try_append`: the infallible `append` calls
+            // `.expect("size overflows MAX_SIZE")` internally, which would abort the
+            // process if the case map ever exceeded `http`'s `MAX_SIZE` (1 << 15).
+            name_map
+                .try_append(header_name.clone(), case_header_name)
+                .or_err(InvalidHTTPHeader, "header name map size overflows MAX_SIZE")?;
+            // Non-panicking `try_append` for the same reason as the case map above.
+            value_map.try_append(header_name, value).or_err(
+                InvalidHTTPHeader,
+                "header value map size overflows MAX_SIZE",
+            )
+        }
+        CaseNames::List(list) => {
+            // A list never holds more than CASE_LIST_SCAN_MAX + 1 names here, so only the
+            // value map can reach `http`'s MAX_SIZE, and it fails before the list changes.
+            let existed = value_map.try_append(header_name, value).or_err(
+                InvalidHTTPHeader,
+                "header value map size overflows MAX_SIZE",
+            )?;
+            if existed {
+                // The run is contiguous, so its end is the last match; for a repeated name that is
+                // the last entry, and the scan stops at once.
+                let end = list
+                    .iter()
+                    .rposition(|case| {
+                        case.as_slice()
+                            .eq_ignore_ascii_case(case_header_name.as_slice())
+                    })
+                    .map(|i| i + 1);
+                debug_assert!(end.is_some(), "appended name is missing from the case list");
+                list.insert(end.unwrap_or(list.len()), case_header_name);
+            } else {
+                list.push(case_header_name);
+            }
+            Ok(existed)
+        }
     }
-
-    // Non-panicking `try_append` for the same reason as the case map above.
-    value_map.try_append(header_name, value).or_err(
-        InvalidHTTPHeader,
-        "header value map size overflows MAX_SIZE",
-    )
 }
 
 #[inline]
 fn insert_header_value<T>(
-    name_map: Option<&mut CaseMap>,
+    names: Option<&mut CaseNames>,
     value_map: &mut HMap<T>,
     name: impl IntoCaseHeaderName,
     value: T,
@@ -909,31 +1073,74 @@ fn insert_header_value<T>(
         .as_slice()
         .try_into()
         .or_err(InvalidHTTPHeader, "invalid header name")?;
-    if let Some(name_map) = name_map {
-        // store the original case in the map
-        name_map.insert(header_name.clone(), case_header_name);
+    let Some(names) = names else {
+        value_map.insert(header_name, value);
+        return Ok(());
+    };
+    names.promote(value_map);
+    match names {
+        CaseNames::Map(name_map) => {
+            // store the original case in the map
+            name_map.insert(header_name.clone(), case_header_name);
+            value_map.insert(header_name, value);
+        }
+        CaseNames::List(list) => {
+            if value_map.insert(header_name, value).is_some() {
+                let (start, end) = case_run(list, case_header_name.as_slice());
+                debug_assert!(start < end, "inserted name is missing from the case list");
+                if start < end {
+                    list[start] = case_header_name;
+                    list.drain(start + 1..end);
+                } else {
+                    list.push(case_header_name);
+                }
+            } else {
+                list.push(case_header_name);
+            }
+        }
     }
-    value_map.insert(header_name, value);
     Ok(())
 }
 
 // the &N here is to avoid clone(). None Copy type like String can impl AsHeaderName
 #[inline]
 fn remove_header<'a, T, N: ?Sized>(
-    name_map: Option<&mut CaseMap>,
+    names: Option<&mut CaseNames>,
     value_map: &mut HMap<T>,
     name: &'a N,
 ) -> Option<T>
 where
     &'a N: 'a + AsHeaderName,
 {
-    let removed = value_map.remove(name);
-    if removed.is_some() {
-        if let Some(name_map) = name_map {
-            name_map.remove(name);
+    let Some(names) = names else {
+        return value_map.remove(name);
+    };
+    names.promote(value_map);
+    match names {
+        CaseNames::Map(name_map) => {
+            let removed = value_map.remove(name);
+            if removed.is_some() {
+                name_map.remove(name);
+            }
+            removed
+        }
+        CaseNames::List(list) => {
+            // A miss stays a single hash lookup. A hit looks the entry up again to get the
+            // key, which is the name the list is searched for.
+            if !value_map.contains_key(name) {
+                return None;
+            }
+            let Ok(HEntry::Occupied(entry)) = value_map.try_entry(name) else {
+                debug_assert!(false, "a present header has no entry");
+                return value_map.remove(name);
+            };
+            let (key, mut values) = entry.remove_entry_mult();
+            let first = values.next();
+            drop(values);
+            remove_case_run(list, key.as_str().as_bytes());
+            first
         }
     }
-    removed
 }
 
 /// Build a [`HeaderValue`] from owned bytes, normalizing the value per RFC
@@ -1033,45 +1240,143 @@ fn normalize_field_value(raw: bytes::Bytes) -> bytes::Bytes {
     bytes::Bytes::from(unfolded)
 }
 
+/// Whether `case` spells `key` in some letter case.
 #[inline]
-fn header_to_h1_wire(key_map: Option<&CaseMap>, value_map: &HMap, buf: &mut impl BufMut) {
+fn is_case_variant(case: &CaseHeaderName, key: &HeaderName) -> bool {
+    same_name_ignoring_case(case.as_slice(), key.as_str().as_bytes())
+}
+
+/// `case.eq_ignore_ascii_case(key)` for a `key` that is already lowercase, as a `HeaderName` is.
+/// It lowers eight bytes at a time and has no early exit, because a per-byte compare costs more
+/// than everything else in writing a header.
+#[inline]
+fn same_name_ignoring_case(case: &[u8], key: &[u8]) -> bool {
+    #[inline]
+    fn lower(word: u64) -> u64 {
+        const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let x = word & LOW7;
+        // A byte's high bit is set when it is at least b'A', and when it is at least b'['.
+        let at_least_a = x + 0x3f3f_3f3f_3f3f_3f3f;
+        let past_z = x + 0x2525_2525_2525_2525;
+        word | ((at_least_a & !past_z & HIGH) >> 2)
+    }
+    #[inline]
+    fn same8(case: &[u8], key: &[u8]) -> bool {
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+        lower(word(case)) == word(key)
+    }
+
+    let len = case.len();
+    if len != key.len() {
+        return false;
+    }
+    if len >= 8 {
+        // The last word may overlap the one before it, so no byte is left over.
+        let mut same = same8(&case[len - 8..], &key[len - 8..]);
+        for (c, k) in case.chunks_exact(8).zip(key.chunks_exact(8)) {
+            same &= same8(c, k);
+        }
+        same
+    } else if len >= 4 {
+        let word = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().unwrap()));
+        (lower(word(&case[..4])) == word(&key[..4]))
+            & (lower(word(&case[len - 4..])) == word(&key[len - 4..]))
+    } else {
+        case.iter()
+            .zip(key)
+            .fold(true, |same, (c, k)| same & (c.to_ascii_lowercase() == *k))
+    }
+}
+
+fn titled_or_key(header: &HeaderName) -> &str {
+    case_header_name::titled_header_name_str(header).unwrap_or(header.as_str())
+}
+
+#[inline]
+fn header_to_h1_wire(names: Option<&CaseNames>, value_map: &HMap, buf: &mut impl BufMut) {
     const CRLF: &[u8; 2] = b"\r\n";
     const HEADER_KV_DELIMITER: &[u8; 2] = b": ";
 
-    if let Some(key_map) = key_map {
-        case_header_iter(key_map.into(), value_map).for_each(|(case_header, val)| {
-            buf.put_slice(case_header.as_slice());
-            buf.put_slice(HEADER_KV_DELIMITER);
-            buf.put_slice(val.as_ref());
-            buf.put_slice(CRLF);
-        });
-    } else {
-        for (header, value) in value_map {
-            let titled_header =
-                case_header_name::titled_header_name_str(header).unwrap_or(header.as_str());
-            buf.put_slice(titled_header.as_bytes());
-            buf.put_slice(HEADER_KV_DELIMITER);
-            buf.put_slice(value.as_ref());
-            buf.put_slice(CRLF);
+    match names {
+        Some(CaseNames::List(list)) => {
+            let mut cases = list.iter();
+            for (header, val) in value_map.iter() {
+                match cases.next().filter(|case| is_case_variant(case, header)) {
+                    Some(case_header) => buf.put_slice(case_header.as_slice()),
+                    None => {
+                        debug_assert!(false, "case list out of step with the headers");
+                        buf.put_slice(titled_or_key(header).as_bytes());
+                    }
+                }
+                buf.put_slice(HEADER_KV_DELIMITER);
+                buf.put_slice(val.as_ref());
+                buf.put_slice(CRLF);
+            }
+        }
+        Some(names @ CaseNames::Map(_)) => {
+            case_header_iter(Some(names), value_map).for_each(|(case_header, val)| {
+                buf.put_slice(case_header.as_slice());
+                buf.put_slice(HEADER_KV_DELIMITER);
+                buf.put_slice(val.as_ref());
+                buf.put_slice(CRLF);
+            });
+        }
+        None => {
+            for (header, value) in value_map {
+                buf.put_slice(titled_or_key(header).as_bytes());
+                buf.put_slice(HEADER_KV_DELIMITER);
+                buf.put_slice(value.as_ref());
+                buf.put_slice(CRLF);
+            }
+        }
+    }
+}
+
+/// The case-name iterator of either storage, zipped with the value map.
+enum CaseIter<'a> {
+    List(std::iter::Zip<std::slice::Iter<'a, CaseHeaderName>, http::header::Iter<'a, HeaderValue>>),
+    Map(
+        std::iter::Zip<http::header::Iter<'a, CaseHeaderName>, http::header::Iter<'a, HeaderValue>>,
+    ),
+    Empty,
+}
+
+impl<'a> Iterator for CaseIter<'a> {
+    type Item = (&'a CaseHeaderName, &'a HeaderValue);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            CaseIter::List(iter) => {
+                let (case, (header, value)) = iter.next()?;
+                debug_assert!(
+                    case.as_slice()
+                        .eq_ignore_ascii_case(header.as_str().as_bytes()),
+                    "case list out of step with the headers"
+                );
+                Some((case, value))
+            }
+            CaseIter::Map(iter) => {
+                let ((h1, name), (h2, value)) = iter.next()?;
+                // in case the header iteration order changes in future versions of HMap
+                assert_eq!(h1, h2, "header iter mismatch {}, {}", h1, h2);
+                Some((name, value))
+            }
+            CaseIter::Empty => None,
         }
     }
 }
 
 #[inline]
 fn case_header_iter<'a>(
-    name_map: Option<&'a CaseMap>,
+    names: Option<&'a CaseNames>,
     value_map: &'a HMap,
 ) -> impl Iterator<Item = (&'a CaseHeaderName, &'a HeaderValue)> + 'a {
-    name_map.into_iter().flat_map(|name_map| {
-        name_map
-            .iter()
-            .zip(value_map.iter())
-            .map(|((h1, name), (h2, value))| {
-                // in case the header iteration order changes in future versions of HMap
-                assert_eq!(h1, h2, "header iter mismatch {}, {}", h1, h2);
-                (name, value)
-            })
-    })
+    match names {
+        Some(CaseNames::List(list)) => CaseIter::List(list.iter().zip(value_map.iter())),
+        Some(CaseNames::Map(name_map)) => CaseIter::Map(name_map.iter().zip(value_map.iter())),
+        None => CaseIter::Empty,
+    }
 }
 
 #[cfg(test)]
@@ -1242,6 +1547,606 @@ mod tests {
         let mut buf: Vec<u8> = vec![];
         resp.header_to_h1_wire(&mut buf);
         assert_eq!(buf, b"FoO: Bar\r\nBAZ: baR\r\n");
+    }
+
+    fn wire_of_request(req: &RequestHeader) -> Vec<u8> {
+        let mut buf: Vec<u8> = vec![];
+        req.header_to_h1_wire(&mut buf);
+        buf
+    }
+
+    fn wire_of_response(resp: &ResponseHeader) -> Vec<u8> {
+        let mut buf: Vec<u8> = vec![];
+        resp.header_to_h1_wire(&mut buf);
+        buf
+    }
+
+    #[test]
+    fn insert_after_append_replaces_every_case_variant() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("FoO", "1").unwrap();
+        req.append_header("fOO", "2").unwrap();
+        req.append_header("BAZ", "3").unwrap();
+        req.append_header("Foo", "4").unwrap();
+        req.insert_header("fOo", "new").unwrap();
+        assert_eq!(wire_of_request(&req), b"fOo: new\r\nBAZ: 3\r\n");
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("FoO", "1").unwrap();
+        resp.append_header("fOO", "2").unwrap();
+        resp.append_header("BAZ", "3").unwrap();
+        resp.append_header("Foo", "4").unwrap();
+        resp.insert_header("fOo", "new").unwrap();
+        assert_eq!(wire_of_response(&resp), b"fOo: new\r\nBAZ: 3\r\n");
+    }
+
+    #[test]
+    fn clone_keeps_header_case_and_order() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Host", "h").unwrap();
+        req.append_header("X-ONE", "1").unwrap();
+        req.append_header("x-one", "2").unwrap();
+        req.append_header("uSeR-aGeNt", "ua").unwrap();
+        let copy = req.clone();
+        let expected: &[u8] = b"Host: h\r\nX-ONE: 1\r\nx-one: 2\r\nuSeR-aGeNt: ua\r\n";
+        assert_eq!(wire_of_request(&copy), expected);
+        assert!(copy.has_case());
+
+        // the copy is independent of the original
+        req.remove_header("host");
+        req.append_header("Late", "x").unwrap();
+        assert_eq!(wire_of_request(&copy), expected);
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("Host", "h").unwrap();
+        resp.append_header("X-ONE", "1").unwrap();
+        resp.append_header("x-one", "2").unwrap();
+        resp.append_header("uSeR-aGeNt", "ua").unwrap();
+        let copy = resp.clone();
+        assert_eq!(wire_of_response(&copy), expected);
+        resp.remove_header("host");
+        resp.append_header("Late", "x").unwrap();
+        assert_eq!(wire_of_response(&copy), expected);
+    }
+
+    #[test]
+    fn remove_moves_the_last_name_into_the_gap() {
+        // HeaderMap removes with swap_remove: the last name, with all of its
+        // values, takes the place of the removed one.
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("DD", "5"),
+        ] {
+            req.append_header(n, v).unwrap();
+        }
+        req.remove_header("aa");
+        assert_eq!(
+            wire_of_request(&req),
+            b"dD: 4\r\nDD: 5\r\nbB: 2\r\ncC: 3\r\n"
+        );
+        req.remove_header("bb");
+        assert_eq!(wire_of_request(&req), b"dD: 4\r\nDD: 5\r\ncC: 3\r\n");
+        req.remove_header("dd");
+        assert_eq!(wire_of_request(&req), b"cC: 3\r\n");
+
+        let mut resp = ResponseHeader::new(None);
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("DD", "5"),
+        ] {
+            resp.append_header(n, v).unwrap();
+        }
+        resp.remove_header("aa");
+        assert_eq!(
+            wire_of_response(&resp),
+            b"dD: 4\r\nDD: 5\r\nbB: 2\r\ncC: 3\r\n"
+        );
+        resp.remove_header("bb");
+        assert_eq!(wire_of_response(&resp), b"dD: 4\r\nDD: 5\r\ncC: 3\r\n");
+    }
+
+    #[test]
+    fn append_to_an_earlier_name_keeps_values_adjacent() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Aa", "1").unwrap();
+        req.append_header("bB", "2").unwrap();
+        req.append_header("aA", "3").unwrap();
+        req.append_header("Cc", "4").unwrap();
+        req.append_header("AA", "5").unwrap();
+        assert_eq!(
+            wire_of_request(&req),
+            b"Aa: 1\r\naA: 3\r\nAA: 5\r\nbB: 2\r\nCc: 4\r\n"
+        );
+
+        let mut resp = ResponseHeader::new(None);
+        resp.append_header("Aa", "1").unwrap();
+        resp.append_header("bB", "2").unwrap();
+        resp.append_header("aA", "3").unwrap();
+        resp.append_header("Cc", "4").unwrap();
+        resp.append_header("AA", "5").unwrap();
+        assert_eq!(
+            wire_of_response(&resp),
+            b"Aa: 1\r\naA: 3\r\nAA: 5\r\nbB: 2\r\nCc: 4\r\n"
+        );
+    }
+
+    fn mapped(
+        map: impl FnOnce(&mut dyn FnMut(HeaderNameVariant, &HeaderValue) -> Result<()>) -> Result<()>,
+    ) -> Vec<(String, String)> {
+        let mut out = vec![];
+        map(&mut |name, value| {
+            let name = match name {
+                HeaderNameVariant::Case(n) => {
+                    format!("case:{}", String::from_utf8_lossy(n.as_slice()))
+                }
+                HeaderNameVariant::Titled(n) => format!("titled:{n}"),
+            };
+            out.push((name, value.to_str().unwrap().to_string()));
+            Ok(())
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn map_reports_case_after_mutations() {
+        fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+            v.iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect()
+        }
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("Dd", "5"),
+        ] {
+            req.append_header(n, v).unwrap();
+        }
+        req.remove_header("aa");
+        req.insert_header("CC", "9").unwrap();
+        // c sits at the end of the entries, after d: [d, b, c]
+        let got = mapped(|f| req.map(|n, v| f(n, v)));
+        assert_eq!(
+            got,
+            pairs(&[
+                ("case:dD", "4"),
+                ("case:Dd", "5"),
+                ("case:bB", "2"),
+                ("case:CC", "9")
+            ])
+        );
+
+        let mut resp = ResponseHeader::new(None);
+        for (n, v) in [
+            ("aA", "1"),
+            ("bB", "2"),
+            ("cC", "3"),
+            ("dD", "4"),
+            ("Dd", "5"),
+        ] {
+            resp.append_header(n, v).unwrap();
+        }
+        resp.remove_header("aa");
+        resp.insert_header("CC", "9").unwrap();
+        assert_eq!(mapped(|f| resp.map(|n, v| f(n, v))), got);
+
+        // without case tracking `map` reports titled or lowercase names
+        let mut plain = RequestHeader::new_no_case(None);
+        plain.append_header("CONTENT-type", "t").unwrap();
+        plain.append_header("X-Foo", "f").unwrap();
+        assert_eq!(
+            mapped(|f| plain.map(|n, v| f(n, v))),
+            pairs(&[("titled:Content-Type", "t"), ("titled:x-foo", "f")])
+        );
+    }
+
+    /// Request and response headers behind one interface, so one sequence of
+    /// operations drives both.
+    trait CaseHdr: Clone {
+        fn fresh() -> Self;
+        fn force_map(&mut self);
+        fn is_list(&self) -> bool;
+        fn is_map(&self) -> bool;
+        fn append(&mut self, name: impl IntoCaseHeaderName, value: &str) -> Result<bool>;
+        fn insert(&mut self, name: impl IntoCaseHeaderName, value: &str) -> Result<()>;
+        fn remove<'a, N: ?Sized>(&mut self, name: &'a N) -> Option<HeaderValue>
+        where
+            &'a N: 'a + AsHeaderName;
+        fn wire(&self) -> Vec<u8>;
+        fn mapped_names(&self) -> Vec<(String, String)>;
+        fn case_iter(&self) -> Vec<(Vec<u8>, Vec<u8>)>;
+        fn has_case_names(&self) -> bool;
+    }
+
+    macro_rules! impl_case_hdr {
+        ($ty:ty, $fresh:expr) => {
+            impl CaseHdr for $ty {
+                fn fresh() -> Self {
+                    $fresh
+                }
+                fn force_map(&mut self) {
+                    if let Some(names) = self.header_name_map.as_mut() {
+                        names.force_map(&self.base.headers);
+                    }
+                }
+                fn is_list(&self) -> bool {
+                    matches!(self.header_name_map, Some(CaseNames::List(_)))
+                }
+                fn is_map(&self) -> bool {
+                    matches!(self.header_name_map, Some(CaseNames::Map(_)))
+                }
+                fn append(&mut self, name: impl IntoCaseHeaderName, value: &str) -> Result<bool> {
+                    self.append_header(name, value.to_string())
+                }
+                fn insert(&mut self, name: impl IntoCaseHeaderName, value: &str) -> Result<()> {
+                    self.insert_header(name, value.to_string())
+                }
+                fn remove<'a, N: ?Sized>(&mut self, name: &'a N) -> Option<HeaderValue>
+                where
+                    &'a N: 'a + AsHeaderName,
+                {
+                    self.remove_header(name)
+                }
+                fn wire(&self) -> Vec<u8> {
+                    let mut buf: Vec<u8> = vec![];
+                    self.header_to_h1_wire(&mut buf);
+                    buf
+                }
+                fn mapped_names(&self) -> Vec<(String, String)> {
+                    mapped(|f| self.map(f))
+                }
+                fn case_iter(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+                    self.case_header_iter()
+                        .map(|(n, v)| (n.as_slice().to_vec(), v.as_bytes().to_vec()))
+                        .collect()
+                }
+                fn has_case_names(&self) -> bool {
+                    self.has_case()
+                }
+            }
+        };
+    }
+    impl_case_hdr!(
+        RequestHeader,
+        RequestHeader::build("GET", b"/", None).unwrap()
+    );
+    impl_case_hdr!(ResponseHeader, ResponseHeader::new(None));
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const SHARED_NAMES: [&str; 8] = [
+        "host",
+        "x-lit-a",
+        "accept",
+        "content-type",
+        "x-a",
+        "x-b",
+        "set-cookie",
+        "vary",
+    ];
+    const STATIC_SPELLINGS: [&str; 6] = ["Host", "hOST", "X-Lit-A", "x-lit-a", "X-LIT-A", "Accept"];
+
+    fn base_name(i: usize) -> String {
+        match SHARED_NAMES.get(i) {
+            Some(name) => name.to_string(),
+            None => format!("x-n{i}"),
+        }
+    }
+
+    fn respell(rng: &mut XorShift, name: &str) -> String {
+        name.chars()
+            .map(|c| {
+                if rng.below(2) == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    /// Drive a list-backed header and a forced-map one through the same operations. The map
+    /// is what `http` keeps in order by itself, so it is the oracle for the list.
+    fn run_differential<H: CaseHdr>(seed: u64, ops: usize, pool: usize) -> (bool, bool) {
+        let mut rng = XorShift(seed);
+        let mut subject = H::fresh();
+        let mut oracle = H::fresh();
+        oracle.force_map();
+        let (mut saw_list, mut saw_map) = (false, false);
+        let mut history: Vec<String> = vec![];
+
+        for step in 0..ops {
+            let base = base_name(rng.below(pool));
+            let value = format!("v{step}");
+            let kind = rng.below(7);
+            let op = rng.below(10);
+            let spelling = respell(&mut rng, &base);
+            let literal = STATIC_SPELLINGS[rng.below(STATIC_SPELLINGS.len())];
+            history.push(format!("{op}:{kind}:{spelling}/{literal}"));
+
+            macro_rules! name_op {
+                ($method:ident) => {{
+                    match kind {
+                        0 => (
+                            format!("{:?}", subject.$method(spelling.clone(), &value)),
+                            format!("{:?}", oracle.$method(spelling.clone(), &value)),
+                        ),
+                        1 => (
+                            format!("{:?}", subject.$method(literal, &value)),
+                            format!("{:?}", oracle.$method(literal, &value)),
+                        ),
+                        2 => {
+                            let name = HeaderName::from_bytes(spelling.as_bytes()).unwrap();
+                            (
+                                format!("{:?}", subject.$method(name.clone(), &value)),
+                                format!("{:?}", oracle.$method(name, &value)),
+                            )
+                        }
+                        3 => {
+                            let name = HeaderName::from_bytes(spelling.as_bytes()).unwrap();
+                            (
+                                format!("{:?}", subject.$method(&name, &value)),
+                                format!("{:?}", oracle.$method(&name, &value)),
+                            )
+                        }
+                        4 => {
+                            let name = bytes::Bytes::from(spelling.clone().into_bytes());
+                            (
+                                format!("{:?}", subject.$method(name.clone(), &value)),
+                                format!("{:?}", oracle.$method(name, &value)),
+                            )
+                        }
+                        5 => {
+                            let name = CaseHeaderName::new(spelling.clone());
+                            (
+                                format!("{:?}", subject.$method(name.clone(), &value)),
+                                format!("{:?}", oracle.$method(name, &value)),
+                            )
+                        }
+                        _ => {
+                            let name = spelling.clone();
+                            (
+                                format!("{:?}", subject.$method(name.clone(), &value)),
+                                format!("{:?}", oracle.$method(name, &value)),
+                            )
+                        }
+                    }
+                }};
+            }
+
+            let (got, want) = match op {
+                0..=3 => name_op!(append),
+                4..=5 => name_op!(insert),
+                6..=8 => match kind % 3 {
+                    0 => (
+                        format!("{:?}", subject.remove(spelling.as_str())),
+                        format!("{:?}", oracle.remove(spelling.as_str())),
+                    ),
+                    1 => {
+                        let name = spelling.clone();
+                        (
+                            format!("{:?}", subject.remove(&name)),
+                            format!("{:?}", oracle.remove(&name)),
+                        )
+                    }
+                    _ => {
+                        let name = HeaderName::from_bytes(spelling.as_bytes()).unwrap();
+                        (
+                            format!("{:?}", subject.remove(&name)),
+                            format!("{:?}", oracle.remove(&name)),
+                        )
+                    }
+                },
+                _ => {
+                    subject = subject.clone();
+                    (String::new(), String::new())
+                }
+            };
+
+            saw_list |= subject.is_list();
+            saw_map |= subject.is_map();
+            let ctx = || format!("seed {seed:#x} step {step} ops {history:?}");
+            assert_eq!(got, want, "result differs: {}", ctx());
+            assert_eq!(subject.wire(), oracle.wire(), "wire differs: {}", ctx());
+            assert_eq!(
+                subject.mapped_names(),
+                oracle.mapped_names(),
+                "map() differs: {}",
+                ctx()
+            );
+            assert_eq!(
+                subject.case_iter(),
+                oracle.case_iter(),
+                "case_header_iter() differs: {}",
+                ctx()
+            );
+            assert_eq!(subject.has_case_names(), oracle.has_case_names());
+        }
+        (saw_list, saw_map)
+    }
+
+    #[test]
+    fn case_names_list_matches_the_map_over_random_sequences() {
+        let (mut lists, mut maps) = (0u32, 0u32);
+        for i in 0..20_000u64 {
+            let seed = 0x9E37_79B9_7F4A_7C15u64 ^ (i + 1).wrapping_mul(0x0100_0000_01B3);
+            let mut sizes = XorShift(seed | 1);
+            let pool = [3, 6, 12, 40, 100][sizes.below(5)];
+            let ops = 1 + sizes.below(if pool == 100 { 260 } else { 80 });
+            let (list, map) = run_differential::<RequestHeader>(seed, ops, pool);
+            let (list2, map2) = run_differential::<ResponseHeader>(seed, ops, pool);
+            assert_eq!((list, map), (list2, map2));
+            lists += list as u32;
+            maps += map as u32;
+        }
+        // both storages were really exercised
+        assert!(lists > 10_000, "{lists}");
+        assert!(maps > 100, "{maps}");
+    }
+
+    fn fill<H: CaseHdr>(count: usize) -> H {
+        let mut h = H::fresh();
+        for i in 0..count {
+            h.append(format!("X-Name-{i}"), "v").unwrap();
+        }
+        h
+    }
+
+    fn promotes_before_a_scan<H: CaseHdr>() {
+        let h = fill::<H>(CASE_LIST_SCAN_MAX);
+        assert!(h.is_list());
+
+        // a second value of an existing name needs a scan of the run
+        let mut a = h.clone();
+        a.append("x-name-3", "w").unwrap();
+        assert!(a.is_map());
+        assert!(a.wire().starts_with(b"X-Name-0: v\r\n"));
+        assert!(a.wire().windows(12).any(|w| w == b"x-name-3: w\r"));
+
+        // replacing a value needs one too
+        let mut b = h.clone();
+        b.insert("x-NAME-5", "w").unwrap();
+        assert!(b.is_map());
+        assert!(b.wire().windows(12).any(|w| w == b"x-NAME-5: w\r"));
+
+        // so does removing a name
+        let mut c = h.clone();
+        assert!(c.remove("x-name-1").is_some());
+        assert!(c.is_map());
+        assert!(c
+            .wire()
+            .starts_with(b"X-Name-0: v\r\nX-Name-63: v\r\nX-Name-2: v\r\n"));
+        assert_eq!(c.case_iter().len(), CASE_LIST_SCAN_MAX - 1);
+
+        // a miss still promotes, and keeps every header
+        let mut d = h.clone();
+        assert!(d.remove("absent").is_none());
+        assert!(d.is_map());
+        assert_eq!(d.wire(), h.wire());
+
+        // one below the bound stays a list
+        let mut e = fill::<H>(CASE_LIST_SCAN_MAX - 1);
+        e.append("x-name-3", "w").unwrap();
+        assert!(e.is_list());
+    }
+
+    #[test]
+    fn long_list_promotes_before_a_scan() {
+        promotes_before_a_scan::<RequestHeader>();
+        promotes_before_a_scan::<ResponseHeader>();
+    }
+
+    #[test]
+    fn wire_never_writes_another_header_name() {
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.append_header("Host", "a").unwrap();
+        req.append_header("X-Two", "b").unwrap();
+        let Some(CaseNames::List(list)) = req.header_name_map.as_mut() else {
+            panic!("a short header set is kept as a list");
+        };
+        list.swap(0, 1);
+
+        let wire = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wire_of_request(&req)));
+        if cfg!(debug_assertions) {
+            assert!(wire.is_err(), "a mismatched name must trip the debug check");
+        } else {
+            assert_eq!(wire.unwrap(), b"host: a\r\nx-two: b\r\n");
+        }
+    }
+
+    #[test]
+    fn same_name_ignoring_case_matches_the_std_compare() {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..200_000 {
+            let len = (rng.next() % 20) as usize;
+            let key: Vec<u8> = (0..len)
+                .map(|_| (rng.next() % 128) as u8)
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            let mut case: Vec<u8> = key
+                .iter()
+                .map(|&b| {
+                    if rng.next() % 2 == 0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            match rng.next() % 4 {
+                0 if len > 0 => case[(rng.next() as usize) % len] = rng.next() as u8,
+                1 if len > 0 => case[(rng.next() as usize) % len] ^= 0x20,
+                _ => {}
+            }
+            assert_eq!(
+                same_name_ignoring_case(&case, &key),
+                case.eq_ignore_ascii_case(&key),
+                "{case:?} vs {key:?}"
+            );
+        }
+        assert!(!same_name_ignoring_case(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn too_many_headers_keep_the_error_text() {
+        fn fill(mut append: impl FnMut(String) -> Result<bool>) -> String {
+            for i in 0..40_000 {
+                if let Err(e) = append(format!("x-{i}")) {
+                    return e.to_string();
+                }
+            }
+            panic!("no overflow after 40000 distinct names");
+        }
+
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        let msg = fill(|n| req.append_header(n, "v"));
+        assert!(
+            msg.contains("header name map size overflows MAX_SIZE"),
+            "{msg}"
+        );
+        // the header is still usable
+        assert!(!wire_of_request(&req).is_empty());
+
+        let mut resp = ResponseHeader::new(None);
+        let msg = fill(|n| resp.append_header(n, "v"));
+        assert!(
+            msg.contains("header name map size overflows MAX_SIZE"),
+            "{msg}"
+        );
+        assert!(!wire_of_response(&resp).is_empty());
+
+        // without case tracking the value map reports it
+        let mut plain = RequestHeader::new_no_case(None);
+        let msg = fill(|n| plain.append_header(n, "v"));
+        assert!(
+            msg.contains("header value map size overflows MAX_SIZE"),
+            "{msg}"
+        );
     }
 
     // These two no longer need patched_http1: the target carries no representable
