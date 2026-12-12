@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use bytes::BytesMut;
 use log::{debug, error};
 use std::any::Any;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -259,7 +260,9 @@ impl ReusedHttpStream {
 }
 
 /// This trait defines the interface of an HTTP application.
-#[async_trait]
+///
+/// The async methods return unboxed futures. Implementors write plain `async fn` and do not use
+/// `#[async_trait]`.
 pub trait HttpServerApp<DS = ()>
 where
     DS: CustomServerSession,
@@ -271,12 +274,12 @@ where
     /// The caller needs to make sure that the connection is in a reusable state
     /// i.e., no error or incomplete read or write headers or bodies. Otherwise
     /// a `None` should be returned.
-    async fn process_new_http(
+    fn process_new_http(
         self: &Arc<Self>,
-        mut session: ServerSession<DS>,
+        session: ServerSession<DS>,
         // TODO: make this ShutdownWatch so that all task can await on this event
         shutdown: &ShutdownWatch,
-    ) -> Option<ReusedHttpStream>;
+    ) -> impl Future<Output = Option<ReusedHttpStream>> + Send;
 
     /// Provide options on how HTTP/2 connection should be established. This function will be called
     /// every time a new HTTP/2 **connection** needs to be established.
@@ -294,15 +297,17 @@ where
         None
     }
 
-    async fn http_cleanup(&self) {}
+    fn http_cleanup(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 
     #[doc(hidden)]
-    async fn process_custom_session(
+    fn process_custom_session(
         self: Arc<Self>,
         _stream: Stream,
         _shutdown: &ShutdownWatch,
-    ) -> Option<Stream> {
-        None
+    ) -> impl Future<Output = Option<Stream>> + Send {
+        async { None }
     }
 }
 

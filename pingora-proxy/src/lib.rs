@@ -2265,7 +2265,6 @@ where
     }
 }
 
-#[async_trait]
 impl<SV, C, DS> HttpServerApp<DS> for HttpProxy<SV, C, DS>
 where
     SV: ProxyHttp<DS> + Send + Sync + 'static,
@@ -3567,6 +3566,18 @@ mod tests {
         let mut session = pending_session();
         session.set_reused(true);
         session
+    }
+
+    #[test]
+    fn process_new_http_future_is_not_boxed() {
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+        let fut = proxy.process_new_http(*pending_session(), &shutdown);
+        // a boxed future is a 16-byte fat pointer
+        assert!(
+            std::mem::size_of_val(&fut) > 16,
+            "process_new_http returns a boxed future"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
