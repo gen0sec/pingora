@@ -2075,7 +2075,7 @@ mod tests {
         if cfg!(debug_assertions) {
             assert!(wire.is_err(), "a mismatched name must trip the debug check");
         } else {
-            assert_eq!(wire.unwrap(), b"host: a\r\nx-two: b\r\n");
+            assert_eq!(wire.unwrap(), b"Host: a\r\nx-two: b\r\n");
         }
     }
 
