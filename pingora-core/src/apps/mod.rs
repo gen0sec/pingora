@@ -22,6 +22,7 @@ use bytes::BytesMut;
 use log::{debug, error};
 use std::any::Any;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -311,133 +312,171 @@ where
     }
 }
 
+/// Allocates the box first and writes the future into it, so a large future is
+/// not built on the stack and copied.
+#[inline(always)]
+fn box_in_place<'a, F, M>(make: M) -> Pin<Box<dyn Future<Output = Option<Stream>> + Send + 'a>>
+where
+    M: FnOnce() -> F,
+    F: Future<Output = Option<Stream>> + Send + 'a,
+{
+    let mut slot = Box::<F>::new_uninit();
+    // SAFETY: the slot is valid for writes of `F` and is initialised before
+    // `assume_init`. If `make` panics, the slot is freed without a drop.
+    unsafe {
+        slot.as_mut_ptr().write(make());
+        Pin::from(slot.assume_init())
+    }
+}
+
+// The body is the one `#[async_trait]` used to expand; keep it as it was.
+#[allow(clippy::unnecessary_map_or)]
+async fn process_new_inner<T, DS>(
+    this: &Arc<T>,
+    mut stream: Stream,
+    shutdown: &ShutdownWatch,
+) -> Option<Stream>
+where
+    T: HttpServerApp<DS> + Send + Sync + 'static,
+    DS: CustomServerSession,
+{
+    let mut h2c = this.server_options().as_ref().map_or(false, |o| o.h2c);
+    let custom = this
+        .server_options()
+        .as_ref()
+        .map_or(false, |o| o.force_custom);
+
+    // h2c is for cleartext connections; on TLS, ALPN handles protocol negotiation.
+    // Otherwise, h2c stays true on TLS streams, forcing HTTP/1.1 clients into HTTP/2
+    if stream.get_ssl_digest().is_some() {
+        h2c = false;
+    }
+    // try to read h2 preface
+    else if h2c && !custom {
+        let mut buf = [0u8; H2_PREFACE.len()];
+        let peeked = stream
+            .try_peek(&mut buf)
+            .await
+            .map_err(|e| {
+                // this error is normal when h1 reuse and close the connection
+                debug!("Read error while peeking h2c preface {e}");
+                e
+            })
+            .ok()?;
+        // not all streams support peeking
+        if peeked {
+            // turn off h2c (use h1) if h2 preface doesn't exist
+            h2c = buf == H2_PREFACE;
+        }
+    }
+    if h2c || matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) {
+        // create a shared connection digest
+        let digest = Arc::new(Digest {
+            ssl_digest: stream.get_ssl_digest(),
+            // TODO: log h2 handshake time
+            timing_digest: stream.get_timing_digest(),
+            proxy_digest: stream.get_proxy_digest(),
+            socket_digest: stream.get_socket_digest(),
+        });
+
+        let h2_options = this.h2_options();
+        let h2_conn = match server::handshake(stream, h2_options).await {
+            Err(e) => {
+                error!("H2 handshake error {e}");
+                return None;
+            }
+            Ok(c) => c,
+        };
+
+        // The accept-loop body — including the graceful-shutdown state
+        // machine — lives in `server::accept_downstream_sessions` so that
+        // the same code path is exercised by tests in `protocols::http::v2`.
+        let app = this.clone();
+        let shutdown_for_session = shutdown.clone();
+        let timeouts = server::IdleReaping {
+            idle: this.server_options().and_then(|o| o.h2_idle_timeout),
+            first_stream: this
+                .server_options()
+                .and_then(|o| o.h2_first_stream_timeout),
+        };
+        server::accept_downstream_sessions(
+            h2_conn,
+            digest,
+            shutdown.clone(),
+            timeouts,
+            |h2_stream, guard| {
+                let app = app.clone();
+                let shutdown = shutdown_for_session.clone();
+                pingora_runtime::current_handle().spawn(async move {
+                    // hold `guard` for the session's lifetime so the accept
+                    // loop's idle timeout sees this connection as busy.
+                    let _guard = guard;
+                    // Note, `PersistentSettings` not currently relevant for h2
+                    app.process_new_http(
+                        ServerSession::<DS>::new_http2_with_custom_session(h2_stream),
+                        &shutdown,
+                    )
+                    .await;
+                });
+            },
+        )
+        .await;
+    } else if custom || matches!(stream.selected_alpn_proto(), Some(ALPN::Custom(_))) {
+        return this.clone().process_custom_session(stream, shutdown).await;
+    } else {
+        // No ALPN or ALPN::H1 and h2c was not configured, fallback to HTTP/1.1
+        let h1_header_count_limit = this
+            .server_options()
+            .map_or_else(HeaderLimit::default, |opts| opts.h1_header_count_limit);
+        let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
+        if *shutdown.borrow() {
+            // stop downstream from reusing if this service is shutting down soon
+            session.set_keepalive(None);
+        } else {
+            // default 60s
+            session.set_keepalive(Some(60));
+        }
+        session.set_keepalive_reuses_remaining(
+            this.server_options()
+                .and_then(|opts| opts.keepalive_request_limit),
+        );
+        session.set_h1_header_count_limit(h1_header_count_limit);
+
+        let mut result = this.process_new_http(session, shutdown).await;
+        while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
+            let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
+            session.set_reused(true);
+            // Keepalive reuse creates a fresh session, so reapply listener parser settings.
+            session.set_h1_header_count_limit(h1_header_count_limit);
+            if let Some(persistent_settings) = persistent_settings {
+                persistent_settings.apply_to_session(&mut session);
+            }
+
+            result = this.process_new_http(session, shutdown).await;
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl<T, DS> ServerApp<DS> for T
 where
     T: HttpServerApp<DS> + Send + Sync + 'static,
     DS: CustomServerSession,
 {
-    async fn process_new(
-        self: &Arc<Self>,
-        mut stream: Stream,
-        shutdown: &ShutdownWatch,
-    ) -> Option<Stream> {
-        let mut h2c = self.server_options().as_ref().map_or(false, |o| o.h2c);
-        let custom = self
-            .server_options()
-            .as_ref()
-            .map_or(false, |o| o.force_custom);
-
-        // h2c is for cleartext connections; on TLS, ALPN handles protocol negotiation.
-        // Otherwise, h2c stays true on TLS streams, forcing HTTP/1.1 clients into HTTP/2
-        if stream.get_ssl_digest().is_some() {
-            h2c = false;
-        }
-        // try to read h2 preface
-        else if h2c && !custom {
-            let mut buf = [0u8; H2_PREFACE.len()];
-            let peeked = stream
-                .try_peek(&mut buf)
-                .await
-                .map_err(|e| {
-                    // this error is normal when h1 reuse and close the connection
-                    debug!("Read error while peeking h2c preface {e}");
-                    e
-                })
-                .ok()?;
-            // not all streams support peeking
-            if peeked {
-                // turn off h2c (use h1) if h2 preface doesn't exist
-                h2c = buf == H2_PREFACE;
-            }
-        }
-        if h2c || matches!(stream.selected_alpn_proto(), Some(ALPN::H2)) {
-            // create a shared connection digest
-            let digest = Arc::new(Digest {
-                ssl_digest: stream.get_ssl_digest(),
-                // TODO: log h2 handshake time
-                timing_digest: stream.get_timing_digest(),
-                proxy_digest: stream.get_proxy_digest(),
-                socket_digest: stream.get_socket_digest(),
-            });
-
-            let h2_options = self.h2_options();
-            let h2_conn = match server::handshake(stream, h2_options).await {
-                Err(e) => {
-                    error!("H2 handshake error {e}");
-                    return None;
-                }
-                Ok(c) => c,
-            };
-
-            // The accept-loop body — including the graceful-shutdown state
-            // machine — lives in `server::accept_downstream_sessions` so that
-            // the same code path is exercised by tests in `protocols::http::v2`.
-            let app = self.clone();
-            let shutdown_for_session = shutdown.clone();
-            let timeouts = server::IdleReaping {
-                idle: self.server_options().and_then(|o| o.h2_idle_timeout),
-                first_stream: self
-                    .server_options()
-                    .and_then(|o| o.h2_first_stream_timeout),
-            };
-            server::accept_downstream_sessions(
-                h2_conn,
-                digest,
-                shutdown.clone(),
-                timeouts,
-                |h2_stream, guard| {
-                    let app = app.clone();
-                    let shutdown = shutdown_for_session.clone();
-                    pingora_runtime::current_handle().spawn(async move {
-                        // hold `guard` for the session's lifetime so the accept
-                        // loop's idle timeout sees this connection as busy.
-                        let _guard = guard;
-                        // Note, `PersistentSettings` not currently relevant for h2
-                        app.process_new_http(
-                            ServerSession::<DS>::new_http2_with_custom_session(h2_stream),
-                            &shutdown,
-                        )
-                        .await;
-                    });
-                },
-            )
-            .await;
-        } else if custom || matches!(stream.selected_alpn_proto(), Some(ALPN::Custom(_))) {
-            return self.clone().process_custom_session(stream, shutdown).await;
-        } else {
-            // No ALPN or ALPN::H1 and h2c was not configured, fallback to HTTP/1.1
-            let h1_header_count_limit = self
-                .server_options()
-                .map_or_else(HeaderLimit::default, |opts| opts.h1_header_count_limit);
-            let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
-            if *shutdown.borrow() {
-                // stop downstream from reusing if this service is shutting down soon
-                session.set_keepalive(None);
-            } else {
-                // default 60s
-                session.set_keepalive(Some(60));
-            }
-            session.set_keepalive_reuses_remaining(
-                self.server_options()
-                    .and_then(|opts| opts.keepalive_request_limit),
-            );
-            session.set_h1_header_count_limit(h1_header_count_limit);
-
-            let mut result = self.process_new_http(session, shutdown).await;
-            while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
-                let mut session = ServerSession::<DS>::new_http1_with_custom_session(stream);
-                session.set_reused(true);
-                // Keepalive reuse creates a fresh session, so reapply listener parser settings.
-                session.set_h1_header_count_limit(h1_header_count_limit);
-                if let Some(persistent_settings) = persistent_settings {
-                    persistent_settings.apply_to_session(&mut session);
-                }
-
-                result = self.process_new_http(session, shutdown).await;
-            }
-        }
-        None
+    // Hand-written so that the connection future is built inside its box. The
+    // `#[async_trait]` expansion builds it on the stack and copies it in.
+    fn process_new<'life0, 'life1, 'async_trait>(
+        self: &'life0 Arc<Self>,
+        stream: Stream,
+        shutdown: &'life1 ShutdownWatch,
+    ) -> Pin<Box<dyn Future<Output = Option<Stream>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        box_in_place(move || process_new_inner::<T, DS>(self, stream, shutdown))
     }
 
     async fn cleanup(&self) {
@@ -448,7 +487,99 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio_test::io::Builder;
+
+    struct DropCount(Arc<AtomicUsize>);
+
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn mock_stream() -> Stream {
+        Box::new(Builder::new().build())
+    }
+
+    // One future that holds a capture across an await, built by `how`.
+    fn capture_future(
+        drops: &Arc<AtomicUsize>,
+    ) -> impl Future<Output = Option<Stream>> + Send + 'static {
+        let held = DropCount(drops.clone());
+        async move {
+            let _held = held;
+            tokio::task::yield_now().await;
+            Some(mock_stream())
+        }
+    }
+
+    type Boxed = Pin<Box<dyn Future<Output = Option<Stream>> + Send>>;
+
+    fn builders() -> [(&'static str, fn(&Arc<AtomicUsize>) -> Boxed); 2] {
+        [
+            ("box_pin", |d| Box::pin(capture_future(d))),
+            ("in_place", |d| {
+                let d = d.clone();
+                box_in_place(move || capture_future(&d))
+            }),
+        ]
+    }
+
+    #[test]
+    fn in_place_box_gives_the_same_output_as_box_pin() {
+        for (name, build) in builders() {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let out = tokio_test::block_on(build(&drops));
+            assert!(out.is_some(), "{name}: output");
+            assert_eq!(drops.load(Ordering::SeqCst), 1, "{name}: drops after run");
+        }
+    }
+
+    #[test]
+    fn in_place_box_drops_captures_once_when_unpolled() {
+        for (name, build) in builders() {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let fut = build(&drops);
+            assert_eq!(drops.load(Ordering::SeqCst), 0, "{name}: before drop");
+            drop(fut);
+            assert_eq!(drops.load(Ordering::SeqCst), 1, "{name}: unpolled drop");
+        }
+    }
+
+    #[test]
+    fn in_place_box_drops_captures_once_when_dropped_mid_poll() {
+        for (name, build) in builders() {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut fut = build(&drops);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(fut.as_mut().poll(&mut cx).is_pending(), "{name}: pending");
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "{name}: held while pending"
+            );
+            drop(fut);
+            assert_eq!(drops.load(Ordering::SeqCst), 1, "{name}: mid-poll drop");
+        }
+    }
+
+    #[test]
+    fn in_place_box_frees_the_slot_without_a_drop_when_make_panics() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let held = DropCount(drops.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            box_in_place(move || -> std::future::Ready<Option<Stream>> {
+                let _held = held;
+                panic!("make failed")
+            })
+        }));
+        assert!(result.is_err());
+        // Only the closure's own capture is dropped, once. The empty slot is
+        // freed without running a destructor on it.
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn http_server_options_preserve_default_header_limit() {

@@ -147,3 +147,7 @@ connection_filter = []
 [[bench]]
 name = "connector_reuse"
 harness = false
+
+[[bench]]
+name = "process_new_box"
+harness = false

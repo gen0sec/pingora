@@ -121,6 +121,12 @@ jobs:
           PINGORA_BODY_FUZZ_SEED: ${{ github.run_id }}
         run: cargo test --release -p pingora-core --lib body_reader_fuzz_soak -- --ignored --nocapture
 
+      # The test is ignored in debug builds: it checks that the connection
+      # future is built in its box, which only optimised code does.
+      - name: Run in-place connection future test
+        if: matrix.toolchain == '1.99.1'
+        run: cargo test --release -p pingora-core --test process_new_in_place
+
       - name: Run cargo clippy
         run: |
           [[ ${{ matrix.toolchain }} != 1.99.1 ]] || cargo clippy --all-targets --all -- --allow=unknown-lints --deny=warnings
