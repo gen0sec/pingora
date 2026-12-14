@@ -36,10 +36,14 @@ use super::connection_filter::ConnectionFilter;
 #[cfg(feature = "connection_filter")]
 use crate::listeners::AcceptAllFilter;
 
+#[cfg(unix)]
+use crate::protocols::l4::ext::is_transparent;
 use crate::protocols::l4::ext::{set_dscp, set_recv_buf, set_snd_buf, set_tcp_fastopen_backlog};
 use crate::protocols::l4::listener::Listener;
+#[cfg(unix)]
+use crate::protocols::l4::socket::SocketAddr as DigestAddr;
 pub use crate::protocols::l4::stream::Stream;
-#[cfg(feature = "connection_filter")]
+#[cfg(any(unix, feature = "connection_filter"))]
 use crate::protocols::GetSocketDigest;
 use crate::protocols::TcpKeepalive;
 #[cfg(unix)]
@@ -306,10 +310,41 @@ async fn bind(addr: &ServerAddress) -> Result<Listener> {
     }
 }
 
+/// The address a specific-bound listener may hand to every connection it accepts, or `None`
+/// when the accepted socket's local address must still be read from the kernel.
+///
+/// `bound` MUST be the value the kernel returned for the listening socket.
+#[cfg(unix)]
+fn seed_policy(bound: SocketAddr, transparent: bool) -> Option<SocketAddr> {
+    let unspecified = match bound.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_unspecified(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
+    };
+    let scoped = matches!(bound, SocketAddr::V6(v6) if v6.scope_id() != 0);
+    (!transparent && !unspecified && !scoped && bound.port() != 0).then_some(bound)
+}
+
+/// Read the seed for `listener` from the kernel. A failed read means no seed.
+#[cfg(unix)]
+fn local_addr_seed(listener: &Listener) -> Option<SocketAddr> {
+    let Listener::Tcp(l) = listener else {
+        return None;
+    };
+    let bound = l.local_addr().ok()?;
+    let transparent = is_transparent(l.as_raw_fd(), bound.is_ipv6()).ok()?;
+    seed_policy(bound, transparent)
+}
+
 #[derive(Clone, Debug)]
 pub struct ListenerEndpoint {
     listen_addr: ServerAddress,
     listener: Arc<Listener>,
+    /// The listening socket's own address, set on each accepted connection's digest when the
+    /// listener is bound to a specific address. Saves a `getsockname` per connection.
+    #[cfg(unix)]
+    local_addr_seed: Option<SocketAddr>,
     #[cfg(feature = "connection_filter")]
     connection_filter: Arc<dyn ConnectionFilter>,
 }
@@ -390,9 +425,12 @@ impl ListenerEndpointBuilder {
             .connection_filter
             .unwrap_or_else(|| Arc::new(AcceptAllFilter));
 
+        let local_addr_seed = local_addr_seed(&listener);
+
         Ok(ListenerEndpoint {
             listen_addr,
             listener: Arc::new(listener),
+            local_addr_seed,
             #[cfg(feature = "connection_filter")]
             connection_filter,
         })
@@ -436,6 +474,7 @@ impl ListenerEndpoint {
         Ok(Self {
             listen_addr: self.listen_addr.clone(),
             listener: Arc::new(self.listener.clone_for_current_runtime()?),
+            local_addr_seed: self.local_addr_seed,
             #[cfg(feature = "connection_filter")]
             connection_filter: self.connection_filter.clone(),
         })
@@ -480,6 +519,15 @@ impl ListenerEndpoint {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn apply_local_addr_seed(&self, stream: &Stream) {
+        if let Some(seed) = self.local_addr_seed {
+            if let Some(digest) = stream.get_socket_digest() {
+                let _ = digest.local_addr.set(Some(DigestAddr::Inet(seed)));
+            }
+        }
+    }
+
     pub async fn accept(&self) -> Result<Stream> {
         #[cfg(feature = "connection_filter")]
         {
@@ -511,6 +559,8 @@ impl ListenerEndpoint {
                     continue;
                 }
 
+                #[cfg(unix)]
+                self.apply_local_addr_seed(&stream);
                 self.apply_stream_settings(&mut stream)?;
                 return Ok(stream);
             }
@@ -522,6 +572,8 @@ impl ListenerEndpoint {
                 .accept()
                 .await
                 .or_err(AcceptError, "Fail to accept()")?;
+            #[cfg(unix)]
+            self.apply_local_addr_seed(&stream);
             self.apply_stream_settings(&mut stream)?;
             Ok(stream)
         }
@@ -531,6 +583,137 @@ impl ListenerEndpoint {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(unix)]
+    mod seeded_local_addr {
+        use super::*;
+        use crate::protocols::l4::socket::SocketAddr as PingoraAddr;
+        use crate::protocols::GetSocketDigest;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr as StdAddr};
+        use std::os::unix::io::AsRawFd;
+
+        /// What the digest holds right after accept, without reading it, and the kernel's
+        /// answer for the accepted socket.
+        async fn accepted(
+            bind: ServerAddress,
+        ) -> (Option<Option<PingoraAddr>>, Option<PingoraAddr>) {
+            let mut builder = ListenerEndpoint::builder();
+            builder.listen_addr(bind);
+            let endpoint = builder.listen(None).await.unwrap();
+            accepted_on(&endpoint).await
+        }
+
+        async fn accepted_on(
+            endpoint: &ListenerEndpoint,
+        ) -> (Option<Option<PingoraAddr>>, Option<PingoraAddr>) {
+            let target = endpoint.local_addr().map(|a| {
+                if a.ip().is_unspecified() {
+                    let ip: IpAddr = if a.is_ipv4() {
+                        Ipv4Addr::LOCALHOST.into()
+                    } else {
+                        Ipv6Addr::LOCALHOST.into()
+                    };
+                    StdAddr::new(ip, a.port())
+                } else {
+                    a
+                }
+            });
+            let accept = endpoint.accept();
+            let client = async {
+                match target {
+                    Some(a) => tokio::net::TcpStream::connect(a)
+                        .await
+                        .map(|c| (Some(c), None)),
+                    None => tokio::net::UnixStream::connect("/tmp/f2_seed_uds")
+                        .await
+                        .map(|c| (None, Some(c))),
+                }
+            };
+            let (stream, _client) = tokio::join!(accept, client);
+            let stream = stream.unwrap();
+            let digest = stream.get_socket_digest().unwrap();
+            let seeded = digest.local_addr.get().cloned();
+            let kernel = PingoraAddr::from_raw_fd(stream.as_raw_fd(), false);
+            (seeded, kernel)
+        }
+
+        #[tokio::test]
+        async fn ipv4_specific_bind_is_seeded_with_the_kernel_value() {
+            let (seeded, kernel) = accepted(ServerAddress::Tcp("127.0.0.1:0".into(), None)).await;
+            assert!(kernel.is_some());
+            assert_eq!(seeded, Some(kernel));
+        }
+
+        #[tokio::test]
+        async fn ipv6_specific_bind_is_seeded_with_the_kernel_value() {
+            let (seeded, kernel) = accepted(ServerAddress::Tcp("[::1]:0".into(), None)).await;
+            assert!(kernel.is_some());
+            assert_eq!(seeded, Some(kernel));
+        }
+
+        #[tokio::test]
+        async fn wildcard_binds_are_not_seeded() {
+            for bind in ["0.0.0.0:0", "[::]:0"] {
+                let (seeded, kernel) = accepted(ServerAddress::Tcp(bind.into(), None)).await;
+                assert!(kernel.is_some(), "{bind}");
+                assert_eq!(seeded, None, "{bind}");
+            }
+        }
+
+        #[tokio::test]
+        async fn uds_is_not_seeded() {
+            let path = "/tmp/f2_seed_uds";
+            let _ = std::fs::remove_file(path);
+            let mut builder = ListenerEndpoint::builder();
+            builder.listen_addr(ServerAddress::Uds(path.into(), None));
+            let endpoint = builder.listen(None).await.unwrap();
+            let (seeded, _) = accepted_on(&endpoint).await;
+            assert_eq!(seeded, None);
+        }
+
+        #[tokio::test]
+        async fn a_runtime_clone_keeps_the_seed() {
+            let mut builder = ListenerEndpoint::builder();
+            builder.listen_addr(ServerAddress::Tcp("127.0.0.1:0".into(), None));
+            let endpoint = builder.listen(None).await.unwrap();
+            let copy = endpoint.clone_for_current_runtime().unwrap();
+            let (seeded, kernel) = accepted_on(&copy).await;
+            assert!(kernel.is_some());
+            assert_eq!(seeded, Some(kernel));
+        }
+
+        #[test]
+        fn policy_table() {
+            let v4 = |ip: [u8; 4], port| StdAddr::from((ip, port));
+            let v6 = |s: &str, port, scope| {
+                let ip: Ipv6Addr = s.parse().unwrap();
+                StdAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope))
+            };
+            let cases: Vec<(StdAddr, bool, bool)> = vec![
+                (v4([127, 0, 0, 1], 8080), false, true),
+                (v4([10, 1, 2, 3], 443), false, true),
+                (v6("::1", 8080, 0), false, true),
+                (v6("2001:db8::1", 8080, 0), false, true),
+                (v6("::ffff:10.1.2.3", 8080, 0), false, true),
+                (v4([0, 0, 0, 0], 8080), false, false),
+                (v6("::", 8080, 0), false, false),
+                (v6("::ffff:0.0.0.0", 8080, 0), false, false),
+                (v6("fe80::1", 8080, 2), false, false),
+                (v4([127, 0, 0, 1], 0), false, false),
+                (v6("::1", 0, 0), false, false),
+                (v4([127, 0, 0, 1], 8080), true, false),
+                (v6("::1", 8080, 0), true, false),
+            ];
+            for (addr, transparent, seeded) in cases {
+                let expected = seeded.then_some(addr);
+                assert_eq!(
+                    seed_policy(addr, transparent),
+                    expected,
+                    "{addr} {transparent}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_listen_tcp() {

@@ -419,6 +419,24 @@ pub fn set_dscp(_sock: RawSocket, _value: u8) -> Result<()> {
     Ok(())
 }
 
+/// Whether the listening socket accepts connections for addresses that are not its own, that is
+/// `IP_TRANSPARENT` (or `IPV6_TRANSPARENT` on an IPv6 socket) is set.
+#[cfg(target_os = "linux")]
+pub fn is_transparent(fd: RawFd, is_ipv6: bool) -> io::Result<bool> {
+    let ip = get_opt_sized::<c_int>(fd, libc::SOL_IP, libc::IP_TRANSPARENT);
+    if !is_ipv6 {
+        return ip.map(|v| v != 0);
+    }
+    let ipv6 = get_opt_sized::<c_int>(fd, libc::SOL_IPV6, libc::IPV6_TRANSPARENT)?;
+    // An IPv6 socket may reject the IPv4 level; only a set flag counts there.
+    Ok(ipv6 != 0 || matches!(ip, Ok(v) if v != 0))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn is_transparent(_fd: RawFd, _is_ipv6: bool) -> io::Result<bool> {
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 pub fn get_socket_cookie(fd: RawFd) -> io::Result<u64> {
     get_opt_sized::<c_ulonglong>(fd, libc::SOL_SOCKET, libc::SO_COOKIE)
