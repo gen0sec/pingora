@@ -115,9 +115,6 @@ impl Listener {
                     .set(Some(peer_addr.into()))
                     .expect("newly created OnceCell must be empty");
                 s.set_socket_digest(digest);
-                // TODO: if listening on a specific bind address, we could save
-                // an extra syscall looking up the local_addr later if we can pass
-                // and init it in the socket digest here
                 s
             }),
             #[cfg(unix)]

@@ -149,5 +149,9 @@ name = "connector_reuse"
 harness = false
 
 [[bench]]
+name = "accept_local_addr"
+harness = false
+
+[[bench]]
 name = "process_new_box"
 harness = false
