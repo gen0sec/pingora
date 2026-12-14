@@ -314,6 +314,10 @@ async fn bind(addr: &ServerAddress) -> Result<Listener> {
 /// when the accepted socket's local address must still be read from the kernel.
 ///
 /// `bound` MUST be the value the kernel returned for the listening socket.
+///
+/// When a BPF `sk_lookup` program or `bpf_sk_assign` steers a connection onto a specific-bound
+/// listener, the accepted socket's `getsockname` is the packet's original destination, but the
+/// seed reports the bound address. Such deployments see the bound address.
 #[cfg(unix)]
 fn seed_policy(bound: SocketAddr, transparent: bool) -> Option<SocketAddr> {
     let unspecified = match bound.ip() {
@@ -343,6 +347,8 @@ pub struct ListenerEndpoint {
     listener: Arc<Listener>,
     /// The listening socket's own address, set on each accepted connection's digest when the
     /// listener is bound to a specific address. Saves a `getsockname` per connection.
+    /// A connection steered onto the listener by `sk_lookup` or `bpf_sk_assign` reports this
+    /// bound address, not the packet's original destination.
     #[cfg(unix)]
     local_addr_seed: Option<SocketAddr>,
     #[cfg(feature = "connection_filter")]
@@ -680,6 +686,70 @@ mod test {
             let (seeded, kernel) = accepted_on(&copy).await;
             assert!(kernel.is_some());
             assert_eq!(seeded, Some(kernel));
+        }
+
+        fn set_int_opt(fd: std::os::unix::io::RawFd, level: i32, name: i32) -> std::io::Result<()> {
+            let one: libc::c_int = 1;
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    level,
+                    name,
+                    &one as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        fn tokio_listener(addr: &str) -> Option<tokio::net::TcpListener> {
+            match std::net::TcpListener::bind(addr) {
+                Ok(l) => {
+                    l.set_nonblocking(true).unwrap();
+                    Some(tokio::net::TcpListener::from_std(l).unwrap())
+                }
+                Err(e) => {
+                    eprintln!("SKIPPED: cannot bind {addr}: {e}");
+                    None
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn plain_sockets_are_not_transparent() {
+            for addr in ["127.0.0.1:0", "[::1]:0"] {
+                let Some(l) = tokio_listener(addr) else {
+                    continue;
+                };
+                let v6 = l.local_addr().unwrap().is_ipv6();
+                assert!(!is_transparent(l.as_raw_fd(), v6).unwrap(), "{addr}");
+                assert!(local_addr_seed(&Listener::Tcp(l)).is_some(), "{addr}");
+            }
+        }
+
+        #[tokio::test]
+        async fn transparent_sockets_are_flagged_and_not_seeded() {
+            let cases = [
+                ("127.0.0.1:0", libc::SOL_IP, libc::IP_TRANSPARENT),
+                ("[::1]:0", libc::SOL_IPV6, libc::IPV6_TRANSPARENT),
+            ];
+            for (addr, level, name) in cases {
+                let Some(l) = tokio_listener(addr) else {
+                    continue;
+                };
+                if let Err(e) = set_int_opt(l.as_raw_fd(), level, name) {
+                    eprintln!("SKIPPED: cannot set the transparent flag on {addr}: {e}");
+                    continue;
+                }
+                let v6 = l.local_addr().unwrap().is_ipv6();
+                assert!(is_transparent(l.as_raw_fd(), v6).unwrap(), "{addr}");
+                assert_eq!(local_addr_seed(&Listener::Tcp(l)), None, "{addr}");
+                eprintln!("RAN: transparent flag checked on {addr}");
+            }
         }
 
         #[test]
