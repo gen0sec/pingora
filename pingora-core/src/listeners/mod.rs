@@ -197,6 +197,7 @@ use crate::server::ListenFds;
 use async_trait::async_trait;
 use pingora_error::{Error, Result};
 use pingora_timeout::timeout;
+use std::sync::atomic::Ordering;
 use std::{any::Any, fs::Permissions, sync::Arc};
 
 pub(crate) use accept_limits::ConnectionPermit;
@@ -685,14 +686,35 @@ impl UninitializedStream {
             return Ok(());
         }
 
-        let peer_addr = self
-            .l4
-            .get_socket_digest()
-            .and_then(|d| d.transport_peer_addr().cloned());
+        let peer_addr = self.l4.get_socket_digest().and_then(|d| {
+            d.peer_addr();
+            d.transport_peer_addr().cloned()
+        });
+        let trusted = peer_addr
+            .as_ref()
+            .is_some_and(proxy_protocol::proxy_protocol_peer_trusted);
         let peer_str = peer_addr
             .as_ref()
             .map(|a| format!("{}", a))
             .unwrap_or_else(|| "unknown".to_string());
+
+        if !trusted {
+            if proxy_protocol::untrusted_peer_sends_header(
+                &mut self.l4,
+                proxy_protocol::proxy_protocol_header_timeout(),
+            )
+            .await
+            {
+                proxy_protocol::PROXY_PROTOCOL_UNTRUSTED_IGNORED.fetch_add(1, Ordering::Relaxed);
+                if let Some(suppressed) = proxy_protocol::untrusted_warn_due() {
+                    warn!(
+                        "PROXY protocol header from untrusted peer {} ignored ({} similar suppressed)",
+                        peer_str, suppressed
+                    );
+                }
+            }
+            return Ok(());
+        }
 
         match proxy_protocol::consume_proxy_header_within(
             &mut self.l4,
@@ -701,6 +723,7 @@ impl UninitializedStream {
         .await
         {
             Ok(Some(header)) => {
+                proxy_protocol::PROXY_PROTOCOL_ACCEPTED.fetch_add(1, Ordering::Relaxed);
                 let real_addr_opt = proxy_protocol::source_addr_from_header(&header);
                 if let Some(real_addr) = real_addr_opt {
                     if let Some(digest) = self.l4.get_socket_digest() {
@@ -738,6 +761,7 @@ impl UninitializedStream {
                 debug!("PROXY protocol is enabled but downstream connection from {} sent no header (connection will continue)", peer_str);
             }
             Err(e) if e.etype() == &ReadTimedout => {
+                proxy_protocol::PROXY_PROTOCOL_TIMEOUT_CLOSED.fetch_add(1, Ordering::Relaxed);
                 debug!(
                     "PROXY protocol header from {} not received in time, closing",
                     peer_str
@@ -745,11 +769,12 @@ impl UninitializedStream {
                 return Err(e);
             }
             Err(e) => {
-                // PROXY protocol parsing failed - this could be due to connection reset
-                // Log at debug level since this is expected when connections are reset
-                debug!("PROXY protocol parsing failed for connection from {}: {:?} (connection may continue if not a PROXY header)", peer_str, e);
-                // Don't propagate the error - let the connection continue
-                // The error might be due to connection reset, which is handled elsewhere
+                proxy_protocol::PROXY_PROTOCOL_MALFORMED_CLOSED.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    "PROXY protocol parsing failed for trusted peer {}: {:?}, closing",
+                    peer_str, e
+                );
+                return Err(e);
             }
         }
 
@@ -1014,8 +1039,10 @@ mod test {
         let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
         let was_enabled = pp::proxy_protocol_enabled();
         let was_bound = pp::proxy_protocol_header_timeout();
+        let was_trusted = pp::proxy_protocol_trusted_sources();
         pp::set_proxy_protocol_enabled(true);
         pp::set_proxy_protocol_header_timeout(Some(Duration::from_millis(200)));
+        pp::set_proxy_protocol_trusted_sources(vec![("127.0.0.0".parse().unwrap(), 8)]);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1024,8 +1051,14 @@ mod test {
             .await
             .unwrap();
         let (socket, _) = listener.accept().await.unwrap();
+        let mut l4: L4Stream = socket.into();
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            l4.set_socket_digest(crate::protocols::SocketDigest::from_raw_fd(l4.as_raw_fd()));
+        }
         let uninit = UninitializedStream {
-            l4: socket.into(),
+            l4,
             tls: None,
             l4_buffer: L4BufferSettings::default(),
             pre_tls_callback: None,
@@ -1043,6 +1076,7 @@ mod test {
 
         pp::set_proxy_protocol_enabled(was_enabled);
         pp::set_proxy_protocol_header_timeout(was_bound);
+        pp::set_proxy_protocol_trusted_sources(was_trusted.to_vec());
 
         let err = result.expect_err("a half header must fail the handshake");
         assert_eq!(err.etype(), &ReadTimedout, "{err}");
@@ -1050,6 +1084,225 @@ mod test {
         match read.expect("the server must close the socket") {
             Ok(0) | Err(_) => {}
             Ok(n) => panic!("unexpected {n} bytes"),
+        }
+    }
+
+    #[cfg(unix)]
+    mod proxy_trust {
+        use super::*;
+        use std::os::fd::AsRawFd;
+
+        const V1_HEADER: &[u8] = b"PROXY TCP4 203.0.113.10 198.51.100.5 54321 443\r\n";
+
+        fn v2_header() -> Vec<u8> {
+            let mut h = vec![
+                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x21, 0x11,
+                0x00, 0x0C,
+            ];
+            h.extend_from_slice(&[203, 0, 113, 10, 198, 51, 100, 5, 0xD4, 0x31, 0x01, 0xBB]);
+            h
+        }
+
+        struct PpState {
+            enabled: bool,
+            bound: Option<Duration>,
+            trusted: Vec<(std::net::IpAddr, u8)>,
+        }
+
+        fn pp_setup(enabled: bool, trusted: &[(&str, u8)]) -> PpState {
+            use crate::protocols::proxy_protocol as pp;
+            let saved = PpState {
+                enabled: pp::proxy_protocol_enabled(),
+                bound: pp::proxy_protocol_header_timeout(),
+                trusted: pp::proxy_protocol_trusted_sources().to_vec(),
+            };
+            pp::set_proxy_protocol_enabled(enabled);
+            pp::set_proxy_protocol_header_timeout(Some(Duration::from_millis(200)));
+            pp::set_proxy_protocol_trusted_sources(
+                trusted
+                    .iter()
+                    .map(|(ip, len)| (ip.parse().unwrap(), *len))
+                    .collect(),
+            );
+            saved
+        }
+
+        fn pp_restore(saved: PpState) {
+            use crate::protocols::proxy_protocol as pp;
+            pp::set_proxy_protocol_enabled(saved.enabled);
+            pp::set_proxy_protocol_header_timeout(saved.bound);
+            pp::set_proxy_protocol_trusted_sources(saved.trusted);
+        }
+
+        async fn handshake_after(
+            payload: &[u8],
+        ) -> (Result<Stream>, TcpStream, Option<std::net::SocketAddr>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            if !payload.is_empty() {
+                client.write_all(payload).await.unwrap();
+            }
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut l4: L4Stream = socket.into();
+            l4.set_socket_digest(crate::protocols::SocketDigest::from_raw_fd(l4.as_raw_fd()));
+            let uninit = UninitializedStream {
+                l4,
+                tls: None,
+                l4_buffer: L4BufferSettings::default(),
+                pre_tls_callback: None,
+                limits: Arc::new(EndpointLimits::new(AcceptLimits::default(), "test".into())),
+                pending: PendingHandshake::uncounted(),
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), uninit.handshake())
+                .await
+                .expect("the handshake must finish");
+            let local = client.local_addr().ok();
+            (result, client, local)
+        }
+
+        fn client_ip(stream: &Stream) -> std::net::SocketAddr {
+            match stream.get_socket_digest().unwrap().peer_addr().unwrap() {
+                SocketAddr::Inet(a) => *a,
+                #[cfg(unix)]
+                SocketAddr::Unix(_) => panic!("unexpected unix peer"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_trusted_v1_header_sets_the_client_addr() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("127.0.0.0", 8)]);
+            let before = pp::proxy_protocol_stats();
+            let (result, _client, _) = handshake_after(V1_HEADER).await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            let stream = result.expect("a trusted header is accepted");
+            assert_eq!(client_ip(&stream), "203.0.113.10:54321".parse().unwrap());
+            assert_eq!(after.accepted, before.accepted + 1);
+            assert_eq!(after.untrusted_ignored, before.untrusted_ignored);
+        }
+
+        #[tokio::test]
+        async fn a_trusted_v2_header_sets_the_client_addr() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("127.0.0.1", 32)]);
+            let (result, _client, _) = handshake_after(&v2_header()).await;
+            pp_restore(saved);
+            let stream = result.expect("a trusted header is accepted");
+            assert_eq!(client_ip(&stream), "203.0.113.10:54321".parse().unwrap());
+        }
+
+        async fn untrusted_header_is_left_unread(header: Vec<u8>) {
+            use crate::protocols::proxy_protocol as pp;
+            use tokio::io::AsyncReadExt;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("10.99.0.0", 16)]);
+            let before = pp::proxy_protocol_stats();
+            let mut payload = header.clone();
+            payload.extend_from_slice(b"HELLO");
+            let (result, _client, client_local) = handshake_after(&payload).await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            let mut stream = result.expect("an untrusted header does not close the connection");
+            assert_eq!(client_ip(&stream), client_local.unwrap());
+            let mut all = vec![0u8; payload.len()];
+            stream.read_exact(&mut all).await.unwrap();
+            assert_eq!(all, payload, "the header bytes stay in the stream");
+            assert_eq!(after.untrusted_ignored, before.untrusted_ignored + 1);
+            assert_eq!(after.accepted, before.accepted);
+        }
+
+        #[tokio::test]
+        async fn an_untrusted_v1_header_is_ignored_and_left_in_the_stream() {
+            untrusted_header_is_left_unread(V1_HEADER.to_vec()).await;
+        }
+
+        #[tokio::test]
+        async fn an_untrusted_v2_header_is_ignored_and_left_in_the_stream() {
+            untrusted_header_is_left_unread(v2_header()).await;
+        }
+
+        #[tokio::test]
+        async fn an_empty_trusted_list_ignores_a_header_from_loopback() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[]);
+            let (result, _client, client_local) = handshake_after(V1_HEADER).await;
+            pp_restore(saved);
+            let stream = result.expect("the connection continues");
+            assert_eq!(client_ip(&stream), client_local.unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_trusted_malformed_header_closes_the_connection() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("127.0.0.0", 8)]);
+            let before = pp::proxy_protocol_stats();
+            let (result, _client, _) = handshake_after(b"PROXY TCP4 not-an-ip x y z\r\n").await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            assert!(result.is_err(), "a malformed trusted header must close");
+            assert_eq!(after.malformed_closed, before.malformed_closed + 1);
+            assert_eq!(after.timeout_closed, before.timeout_closed);
+        }
+
+        #[tokio::test]
+        async fn a_trusted_half_header_counts_as_a_timeout_close() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("127.0.0.0", 8)]);
+            let before = pp::proxy_protocol_stats();
+            let (result, _client, _) = handshake_after(b"PROXY TCP4 203.0.113.62 10.0.").await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            assert_eq!(result.err().map(|e| e.etype().clone()), Some(ReadTimedout));
+            assert_eq!(after.timeout_closed, before.timeout_closed + 1);
+        }
+
+        #[tokio::test]
+        async fn a_trusted_peer_without_a_header_continues() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[("127.0.0.0", 8)]);
+            let (result, _client, client_local) = handshake_after(b"GET / HTTP/1.1\r\n\r\n").await;
+            pp_restore(saved);
+            let stream = result.expect("no header is fine from a trusted peer");
+            assert_eq!(client_ip(&stream), client_local.unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_silent_untrusted_peer_is_not_closed_at_the_header_timeout() {
+            use crate::protocols::proxy_protocol as pp;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(true, &[]);
+            let before = pp::proxy_protocol_stats();
+            let (result, _client, _) = handshake_after(b"").await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            assert!(result.is_ok(), "a silent untrusted peer must not be closed");
+            assert_eq!(after, before);
+        }
+
+        #[tokio::test]
+        async fn a_disabled_feature_reads_nothing() {
+            use crate::protocols::proxy_protocol as pp;
+            use tokio::io::AsyncReadExt;
+            let _guard = pp::GLOBALS_TEST_LOCK.lock().await;
+            let saved = pp_setup(false, &[("127.0.0.0", 8)]);
+            let before = pp::proxy_protocol_stats();
+            let (result, _client, client_local) = handshake_after(V1_HEADER).await;
+            let after = pp::proxy_protocol_stats();
+            pp_restore(saved);
+            let mut stream = result.unwrap();
+            assert_eq!(client_ip(&stream), client_local.unwrap());
+            let mut all = vec![0u8; V1_HEADER.len()];
+            stream.read_exact(&mut all).await.unwrap();
+            assert_eq!(all, V1_HEADER);
+            assert_eq!(after, before);
         }
     }
 
