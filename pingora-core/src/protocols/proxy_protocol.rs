@@ -17,11 +17,13 @@
 use bytes::Bytes;
 use log::{debug, trace};
 use pingora_error::{Error, ErrorType, OrErr, Result};
-use std::net::SocketAddr as StdSocketAddr;
+use std::net::{IpAddr, SocketAddr as StdSocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
+use crate::protocols::l4::socket::SocketAddr;
 use crate::protocols::l4::stream::Stream;
 
 /// Re-export the parsed header type from the underlying `proxy_protocol` crate for convenience.
@@ -73,6 +75,157 @@ pub fn proxy_protocol_header_timeout() -> Option<Duration> {
     match PROXY_PROTOCOL_HEADER_TIMEOUT_MS.load(Ordering::Relaxed) {
         0 => None,
         ms => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// A source range allowed to send PROXY protocol headers: a network address and a prefix length.
+pub type TrustedSource = (IpAddr, u8);
+
+static TRUSTED_SOURCES: RwLock<Option<Arc<[TrustedSource]>>> = RwLock::new(None);
+
+/// Replace the list of peers whose PROXY protocol headers are honoured.
+///
+/// The list starts empty, which trusts nobody. A connection that already read the previous list
+/// keeps it.
+pub fn set_proxy_protocol_trusted_sources(sources: Vec<TrustedSource>) {
+    let list: Arc<[TrustedSource]> = Arc::from(sources);
+    *TRUSTED_SOURCES.write().unwrap_or_else(|e| e.into_inner()) = Some(list);
+}
+
+/// The list set by [`set_proxy_protocol_trusted_sources`].
+pub fn proxy_protocol_trusted_sources() -> Arc<[TrustedSource]> {
+    TRUSTED_SOURCES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::from(Vec::new()))
+}
+
+fn prefix_matches(ip: IpAddr, net: IpAddr, len: u8) -> bool {
+    match (ip.to_canonical(), net.to_canonical()) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let len = len.min(32);
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(net) & mask
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let len = len.min(128);
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(net) & mask
+        }
+        _ => false,
+    }
+}
+
+/// Whether a PROXY protocol header from `peer` is honoured. Non-IP peers are never trusted.
+pub fn proxy_protocol_peer_trusted(peer: &SocketAddr) -> bool {
+    let SocketAddr::Inet(addr) = peer else {
+        return false;
+    };
+    let ip = addr.ip();
+    proxy_protocol_trusted_sources()
+        .iter()
+        .any(|(net, len)| prefix_matches(ip, *net, *len))
+}
+
+/// Whether `data` starts like a PROXY protocol v1 or v2 header.
+///
+/// A v1 header needs the full `PROXY ` prefix. A v2 header needs at least 4 bytes of its
+/// 12-byte signature.
+pub fn looks_like_proxy_header(data: &[u8]) -> bool {
+    if data.starts_with(b"PROXY ") {
+        return true;
+    }
+    let n = data.len().min(PROXY_V2_SIGNATURE.len());
+    n >= 4 && data[..n] == PROXY_V2_SIGNATURE[..n]
+}
+
+/// Number of PROXY protocol headers per outcome since the process started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyProtocolStats {
+    /// Headers from a trusted peer that were applied.
+    pub accepted: u64,
+    /// Headers from an untrusted peer that were left unread.
+    pub untrusted_ignored: u64,
+    /// Malformed headers from a trusted peer; the connection was closed.
+    pub malformed_closed: u64,
+    /// Headers from a trusted peer that did not arrive in time; the connection was closed.
+    pub timeout_closed: u64,
+}
+
+/// Count of trusted headers applied.
+pub static PROXY_PROTOCOL_ACCEPTED: AtomicU64 = AtomicU64::new(0);
+/// Count of untrusted headers left unread.
+pub static PROXY_PROTOCOL_UNTRUSTED_IGNORED: AtomicU64 = AtomicU64::new(0);
+/// Count of malformed trusted headers.
+pub static PROXY_PROTOCOL_MALFORMED_CLOSED: AtomicU64 = AtomicU64::new(0);
+/// Count of trusted headers that timed out.
+pub static PROXY_PROTOCOL_TIMEOUT_CLOSED: AtomicU64 = AtomicU64::new(0);
+
+/// A snapshot of the PROXY protocol counters.
+pub fn proxy_protocol_stats() -> ProxyProtocolStats {
+    ProxyProtocolStats {
+        accepted: PROXY_PROTOCOL_ACCEPTED.load(Ordering::Relaxed),
+        untrusted_ignored: PROXY_PROTOCOL_UNTRUSTED_IGNORED.load(Ordering::Relaxed),
+        malformed_closed: PROXY_PROTOCOL_MALFORMED_CLOSED.load(Ordering::Relaxed),
+        timeout_closed: PROXY_PROTOCOL_TIMEOUT_CLOSED.load(Ordering::Relaxed),
+    }
+}
+
+/// Read what an untrusted peer sent first, without consuming it, and report whether it looks like
+/// a PROXY protocol header.
+///
+/// One read of up to 16 bytes, bounded by `bound`. A timeout, a read error or EOF yields `false`.
+pub(crate) async fn untrusted_peer_sends_header(
+    stream: &mut Stream,
+    bound: Option<Duration>,
+) -> bool {
+    let mut buf = [0u8; 16];
+    let read = async { stream.read(&mut buf).await };
+    let n = match bound {
+        None => read.await,
+        Some(bound) => match tokio::time::timeout(bound, read).await {
+            Ok(r) => r,
+            Err(_) => return false,
+        },
+    };
+    match n {
+        Ok(n) if n > 0 => {
+            stream.rewind(&buf[..n]);
+            looks_like_proxy_header(&buf[..n])
+        }
+        _ => false,
+    }
+}
+
+const UNTRUSTED_WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Time of the last untrusted-header warning and the number suppressed since.
+static UNTRUSTED_WARN: Mutex<(Option<Instant>, u64)> = Mutex::new((None, 0));
+
+/// Returns the number of warnings suppressed since the last one when a warning is due now.
+pub(crate) fn untrusted_warn_due() -> Option<u64> {
+    let mut state = UNTRUSTED_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match state.0 {
+        Some(last) if now.duration_since(last) < UNTRUSTED_WARN_INTERVAL => {
+            state.1 += 1;
+            None
+        }
+        _ => {
+            let suppressed = std::mem::take(&mut state.1);
+            state.0 = Some(now);
+            Some(suppressed)
+        }
+    }
+}
+
+#[cfg(test)]
+fn reset_untrusted_warn_clock(last: Option<Instant>) {
+    let mut state = UNTRUSTED_WARN.lock().unwrap_or_else(|e| e.into_inner());
+    state.0 = last;
+    if last.is_none() {
+        state.1 = 0;
     }
 }
 
@@ -337,6 +490,7 @@ pub async fn consume_proxy_header(stream: &mut Stream) -> Result<Option<ProxyHea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocols::l4::socket::SocketAddr;
     use crate::protocols::l4::stream::Stream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -491,6 +645,141 @@ mod tests {
         assert_eq!(proxy_protocol_header_timeout(), None);
 
         set_proxy_protocol_header_timeout(previous);
+    }
+
+    fn inet(s: &str) -> SocketAddr {
+        SocketAddr::Inet(s.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_trusts_nobody() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        let previous = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![]);
+        assert!(!proxy_protocol_peer_trusted(&inet("127.0.0.1:1")));
+        assert!(!proxy_protocol_peer_trusted(&inet("[::1]:1")));
+        set_proxy_protocol_trusted_sources(previous.to_vec());
+    }
+
+    #[tokio::test]
+    async fn peers_match_by_cidr_and_family() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        let previous = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![
+            ("10.1.0.0".parse().unwrap(), 16),
+            ("192.0.2.7".parse().unwrap(), 32),
+            ("2001:db8::".parse().unwrap(), 32),
+        ]);
+        assert!(proxy_protocol_peer_trusted(&inet("10.1.200.3:80")));
+        assert!(!proxy_protocol_peer_trusted(&inet("10.2.0.1:80")));
+        assert!(proxy_protocol_peer_trusted(&inet("192.0.2.7:80")));
+        assert!(!proxy_protocol_peer_trusted(&inet("192.0.2.8:80")));
+        assert!(proxy_protocol_peer_trusted(&inet("[2001:db8:1::5]:80")));
+        assert!(!proxy_protocol_peer_trusted(&inet("[2001:db9::5]:80")));
+        set_proxy_protocol_trusted_sources(previous.to_vec());
+    }
+
+    #[tokio::test]
+    async fn an_ipv4_mapped_peer_matches_an_ipv4_range() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        let previous = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![("127.0.0.0".parse().unwrap(), 8)]);
+        assert!(proxy_protocol_peer_trusted(&inet("[::ffff:127.0.0.1]:1")));
+        assert!(!proxy_protocol_peer_trusted(&inet("[::ffff:128.0.0.1]:1")));
+        set_proxy_protocol_trusted_sources(previous.to_vec());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unix_peer_is_never_trusted() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        let previous = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![("0.0.0.0".parse().unwrap(), 0)]);
+        let uds: SocketAddr = std::os::unix::net::SocketAddr::from_pathname("/tmp/pp-trust.sock")
+            .unwrap()
+            .into();
+        assert!(!proxy_protocol_peer_trusted(&uds));
+        set_proxy_protocol_trusted_sources(previous.to_vec());
+    }
+
+    #[tokio::test]
+    async fn a_swapped_list_leaves_a_snapshot_already_read_alone() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        let previous = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![("10.0.0.0".parse().unwrap(), 8)]);
+        let snapshot = proxy_protocol_trusted_sources();
+        set_proxy_protocol_trusted_sources(vec![("172.16.0.0".parse().unwrap(), 12)]);
+        assert_eq!(&*snapshot, &[("10.0.0.0".parse().unwrap(), 8)]);
+        assert!(!proxy_protocol_peer_trusted(&inet("10.0.0.1:1")));
+        assert!(proxy_protocol_peer_trusted(&inet("172.16.0.1:1")));
+        set_proxy_protocol_trusted_sources(previous.to_vec());
+    }
+
+    #[test]
+    fn looks_like_proxy_header_accepts_v1_and_v2_prefixes() {
+        assert!(looks_like_proxy_header(
+            b"PROXY TCP4 1.2.3.4 5.6.7.8 1 2\r\n"
+        ));
+        assert!(looks_like_proxy_header(b"PROXY "));
+        assert!(looks_like_proxy_header(&PROXY_V2_SIGNATURE));
+        assert!(looks_like_proxy_header(&PROXY_V2_SIGNATURE[..4]));
+        assert!(!looks_like_proxy_header(&PROXY_V2_SIGNATURE[..3]));
+        assert!(!looks_like_proxy_header(b"PROXY"));
+        assert!(!looks_like_proxy_header(b"PROXYX TCP4"));
+        assert!(!looks_like_proxy_header(b"GET / HTTP/1.1\r\n"));
+        assert!(!looks_like_proxy_header(&[0x16, 0x03, 0x01, 0x02]));
+        assert!(!looks_like_proxy_header(&[]));
+    }
+
+    #[tokio::test]
+    async fn the_untrusted_warning_is_limited_to_one_per_interval_and_counts_the_rest() {
+        let _guard = GLOBALS_TEST_LOCK.lock().await;
+        reset_untrusted_warn_clock(None);
+        assert_eq!(untrusted_warn_due(), Some(0));
+        assert_eq!(untrusted_warn_due(), None);
+        assert_eq!(untrusted_warn_due(), None);
+        reset_untrusted_warn_clock(Some(Instant::now() - Duration::from_secs(11)));
+        assert_eq!(untrusted_warn_due(), Some(2));
+        reset_untrusted_warn_clock(None);
+    }
+
+    #[tokio::test]
+    async fn the_untrusted_probe_reads_without_consuming() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            client
+                .write_all(b"PROXY TCP4 203.0.113.10 198.51.100.5 54321 443\r\nHELLO")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream: Stream = socket.into();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(untrusted_peer_sends_header(&mut stream, Some(Duration::from_secs(1))).await);
+        let mut all = vec![0u8; 53];
+        stream.read_exact(&mut all).await.unwrap();
+        assert!(all.starts_with(b"PROXY TCP4 203.0.113.10"));
+        assert!(all.ends_with(b"HELLO"));
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn the_untrusted_probe_times_out_quietly_on_a_silent_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = tokio::spawn(async move {
+            let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream: Stream = socket.into();
+        let started = Instant::now();
+        assert!(!untrusted_peer_sends_header(&mut stream, Some(Duration::from_millis(150))).await);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        writer.abort();
     }
 
     #[tokio::test]
